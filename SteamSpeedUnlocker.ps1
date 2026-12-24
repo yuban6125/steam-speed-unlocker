@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Steam Speed Unlocker v1.6 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
+    Steam Speed Unlocker v1.7 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
 .DESCRIPTION
     常见影响 Steam 下载速度的原因：
       1. hosts 残留旧加速器/改流工具写下的失效 Steam CDN 回环劫持 (如 127.0.0.249 黑洞)。
@@ -27,7 +27,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.6'
+$ScriptVersion = '1.7'
 $ScriptRoot    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BackupRoot    = Join-Path $ScriptRoot 'backups'
 $HostsFile     = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
@@ -251,6 +251,8 @@ function Invoke-Diagnose([string]$SteamDir) {
     $errCount  = 0
     $warnCount = 0
 
+    $fastestCellId = Select-FastestSteamCellID
+
     Write-Section '1. Steam 客户端配置与日志诊断'
     if (-not $SteamDir) {
         Write-Err '未检测到 Steam 安装路径，请使用 -SteamPath 参数指定。'
@@ -260,26 +262,27 @@ function Invoke-Diagnose([string]$SteamDir) {
         $cfgPath = Join-Path $SteamDir 'config\config.vdf'
         if (Test-Path $cfgPath) {
             $raw = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
-            if ($raw -match '"DownloadThrottleKbps"\s+"([^"]+)"' -and [int]$Matches[1] -gt 0) {
+            if ($raw -match '"DownloadThrottleKbps"\s+"(\d+)"' -and [long]$Matches[1] -gt 0) {
                 Write-Err "Steam 客户端设置了限速 DownloadThrottleKbps = $($Matches[1])"
                 $errCount++
             } else {
                 Write-Pass 'Steam 客户端未设置 DownloadThrottleKbps 限速'
             }
-            if ($raw -match '"ThrottleDownloadsWhileStreaming"\s+"([^"]+)"' -and [int]$Matches[1] -gt 0) {
+            if ($raw -match '"ThrottleDownloadsWhileStreaming"\s+"(\d+)"' -and [long]$Matches[1] -gt 0) {
                 Write-Warn 'Steam 开启了流式传输时限制下载 (ThrottleDownloadsWhileStreaming = 1)'
                 $warnCount++
             } else {
                 Write-Pass 'Steam 未开启流式传输限速'
             }
-            if ($raw -match '"CellIDServerOverride"\s+"([^"]+)"') {
-                if ($Matches[1] -in @('47', '48', '137', '138', '165', '208', '0')) {
-                    Write-Pass "当前下载区域已设为高速区 (CellID = $($Matches[1]))"
+            if ($raw -match '"CellIDServerOverride"\s+"(\d+)"') {
+                $curCid = $Matches[1]
+                if ($curCid -in @('47', '48', '137', '138', '165', '208', '0') -or $curCid -eq [string]$fastestCellId) {
+                    Write-Pass "当前下载区域已设为高速区 (CellID = $curCid)"
                 } else {
-                    Write-Warn "当前下载区域 CellIDServerOverride = $($Matches[1]) (非国内直连区域，如 32=日本东京)"
+                    Write-Warn "当前下载区域 CellIDServerOverride = $curCid (非最优节点，实测最快为 CellID $fastestCellId)"
                     $warnCount++
                 }
-            } elseif ($raw -match '"CurrentCellID"\s+"([^"]+)"') {
+            } elseif ($raw -match '"CurrentCellID"\s+"(\d+)"') {
                 Write-Pass "当前下载区域为自动模式 (CurrentCellID = $($Matches[1]))"
             }
         }
@@ -293,7 +296,8 @@ function Invoke-Diagnose([string]$SteamDir) {
             }
             $sessionLog = if ($lastStartIdx -ge 0) { $tail[$lastStartIdx..($tail.Count - 1)] } else { $tail }
 
-            $proxyHits = ($sessionLog | Select-String -Pattern '/ 127\.0\.0\.1:\d+').Count
+            # 精确互斥区分：本地代理连接 (外网IP / 127.0.0.1:端口) vs hosts 回环黑洞 (127.x / 127.x)
+            $proxyHits = ($sessionLog | Select-String -Pattern '\((?!127\.)[0-9\.]+:\d+ / 127\.0\.0\.1:\d+').Count
             $deadHits  = ($sessionLog | Select-String -Pattern '\(127\.\d+\.\d+\.\d+:(80|443) / 127\.\d+\.\d+\.\d+:(80|443)').Count
             if ($proxyHits -gt 0) {
                 Write-Err "本次 Steam 启动后有 $proxyHits 条下载连接被迫经过本地代理 (127.0.0.1)"
@@ -365,11 +369,18 @@ function Invoke-Diagnose([string]$SteamDir) {
             Write-Pass "TCP 网卡卸载正常: RSS=$($off.ReceiveSideScaling), RSC=$($off.ReceiveSegmentCoalescing)"
         }
     } catch {}
-    $qos = @(Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object { $_.ThrottleRateActionBitsPerSecond -gt 0 })
+    # 仅检测作用于 Steam 或全局未限程序名的 QoS 限速，避免误报其他软件自身的限速策略
+    $qos = @(Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object {
+        $_.ThrottleRateActionBitsPerSecond -gt 0 -and (
+            [string]::IsNullOrEmpty($_.AppPathNameMatchCondition) -or
+            $_.AppPathNameMatchCondition -match 'steam' -or
+            $_.Name -match 'steam'
+        )
+    })
     if ($qos.Count -gt 0) {
-        foreach ($q in $qos) { Write-Err "发现 QoS 限速策略: $($q.Name) -> $($q.ThrottleRateActionBitsPerSecond) bps"; $errCount++ }
+        foreach ($q in $qos) { Write-Err "发现影响 Steam 的 QoS 限速策略: $($q.Name) -> $($q.ThrottleRateActionBitsPerSecond) bps"; $errCount++ }
     } else {
-        Write-Pass '无 Windows NetQosPolicy 限速策略'
+        Write-Pass '无影响 Steam 的 Windows NetQosPolicy 限速策略'
     }
     $psched = (Get-ItemProperty -Path $PschedRegKey -ErrorAction SilentlyContinue).NonBestEffortLimit
     if ($null -ne $psched -and [int]$psched -gt 0) {
@@ -379,14 +390,17 @@ function Invoke-Diagnose([string]$SteamDir) {
         Write-Pass 'Psched 保留带宽限制正常 (0%)'
     }
 
-    $defaultIfIndexes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex)
+    # 同时检查 /0 与 /1 全局路由，精准识别 Clash / Mihomo / OpenVPN 等半段路由 TUN 全局接管
+    $globalRouteIfs = @(Get-NetRoute -ErrorAction SilentlyContinue |
+        Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0', '0.0.0.0/1', '128.0.0.0/1') } |
+        Select-Object -ExpandProperty InterfaceIndex -Unique)
     foreach ($nic in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })) {
         if ($nic.InterfaceDescription -match 'Wintun|TAP|WireGuard|Clash|Mihomo|sing-box|VPN' -or $nic.Name -match 'tun|vgate|clash|wg|utun') {
-            if ($defaultIfIndexes -contains $nic.ifIndex) {
-                Write-Warn "检测到 TUN 虚拟网卡正在接管默认路由: $($nic.Name) ($($nic.InterfaceDescription))。建议在 VPN 内切回系统代理模式或将 Steam CDN 设为直连"
+            if ($globalRouteIfs -contains $nic.ifIndex) {
+                Write-Warn "检测到 TUN 虚拟网卡正在接管全局路由: $($nic.Name) ($($nic.InterfaceDescription))。建议在 VPN 内切回系统代理模式或将 Steam CDN 设为直连"
                 $warnCount++
             } else {
-                Write-Pass "虚拟网卡 $($nic.Name) 未接管默认路由，Steam 直连不受干扰"
+                Write-Pass "虚拟网卡 $($nic.Name) 未接管全局路由，Steam 直连不受干扰"
             }
         } elseif ($nic.InterfaceDescription -notmatch 'Loopback|Virtual|Tunnel') {
             Write-Info "活动物理网卡: $($nic.Name) ($($nic.InterfaceDescription)) 协商速率 = $($nic.LinkSpeed)"
@@ -403,8 +417,6 @@ function Invoke-Diagnose([string]$SteamDir) {
     } else {
         Write-Pass '未检测到第三方网卡限流服务'
     }
-
-    [void](Select-FastestSteamCellID)
 
     Write-Host ''
     if ($errCount -eq 0 -and $warnCount -eq 0) {
