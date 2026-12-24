@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Steam Speed Unlocker v1.8 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
+    Steam Speed Unlocker v1.9 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
 .DESCRIPTION
     常见影响 Steam 下载速度的原因：
       1. hosts 残留旧加速器/改流工具写下的失效 Steam CDN 回环劫持 (如 127.0.0.249 黑洞)。
@@ -28,7 +28,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.8'
+$ScriptVersion = '1.9'
 $ScriptRoot    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BackupRoot    = Join-Path $ScriptRoot 'backups'
 $HostsFile     = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
@@ -597,10 +597,28 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
             Write-Ok "已移除 Steam QoS 限速策略: $($q.Name)"
         }
     } finally {
-        Write-Utf8NoBom (Join-Path $backupDir 'manifest.json') ($manifest | ConvertTo-Json -Depth 4)
-        Write-Utf8NoBom (Join-Path $BackupRoot 'latest.txt') $backupDir
+        # 若此前只跑过 [3] 生成了最小代理快照，则把最初的代理原值合并进本次全量快照并升级 initial.txt
         $initFile = Join-Path $BackupRoot 'initial.txt'
-        if (-not (Test-Path $initFile)) { Write-Utf8NoBom $initFile $backupDir }
+        $existingInitDir = Resolve-BackupDirFromPointer $initFile
+        $upgradeInitial = (-not $existingInitDir)
+        if ($existingInitDir) {
+            try {
+                $oldM = [System.IO.File]::ReadAllText((Join-Path $existingInitDir 'manifest.json'), [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                $isProxyOnly = ($null -ne $oldM.PSObject.Properties['IsProxyOnlyBackup'] -and [bool]$oldM.IsProxyOnlyBackup) -or
+                               ((-not $oldM.HostsBackedUp) -and (-not $oldM.ConfigBackedUp))
+                if ($isProxyOnly) {
+                    $manifest.ProxyOverrideModified = $true
+                    if ($null -ne $oldM.PSObject.Properties['ProxyOverrideExisted']) { $manifest.ProxyOverrideExisted = [bool]$oldM.ProxyOverrideExisted }
+                    $manifest.ProxyOverride = $oldM.ProxyOverride
+                    $manifest.ProxyEnable   = $oldM.ProxyEnable
+                    $upgradeInitial = $true
+                }
+            } catch {}
+        }
+        Write-Utf8NoBom (Join-Path $backupDir 'manifest.json') ($manifest | ConvertTo-Json -Depth 4)
+        # 仅保存相对时间戳名，确保移动或重命名整个脚本文件夹后依然能找到备份
+        Write-Utf8NoBom (Join-Path $BackupRoot 'latest.txt') $ts
+        if ($upgradeInitial) { Write-Utf8NoBom $initFile $ts }
     }
 
     # 步骤 5: 以普通用户权限重启 Steam
@@ -618,14 +636,39 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
 # ============================================================
 # 3. ProxyOverride 防覆盖守护模式
 # ============================================================
+function Resolve-BackupDirFromPointer([string]$PointerFile) {
+    if (Test-Path $PointerFile) {
+        $raw = (Get-Content -Path $PointerFile -Raw -ErrorAction SilentlyContinue)
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            $val = $raw.Trim()
+            # 1) 兼容绝对路径（未移动文件夹）
+            if ((Test-Path $val) -and (Test-Path (Join-Path $val 'manifest.json'))) { return $val }
+            # 2) 兼容相对时间戳名或移动文件夹后的绝对路径（取末级目录名拼接当前 BackupRoot）
+            $leaf = Split-Path -Leaf $val
+            if ($leaf) {
+                $rel = Join-Path $BackupRoot $leaf
+                if ((Test-Path $rel) -and (Test-Path (Join-Path $rel 'manifest.json'))) { return $rel }
+            }
+        }
+    }
+    # 3) 兜底：若指针文件异常，扫描 backups 下最早包含 manifest.json 的备份目录
+    if (Test-Path $BackupRoot) {
+        $fallback = Get-ChildItem -Path $BackupRoot -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name | Where-Object { Test-Path (Join-Path $_.FullName 'manifest.json') } | Select-Object -First 1
+        if ($fallback) { return $fallback.FullName }
+    }
+    return $null
+}
+
 function Ensure-ProxyInitialBackup($InetProps) {
     $initFile = Join-Path $BackupRoot 'initial.txt'
-    if (Test-Path $initFile) { return }
+    if (Resolve-BackupDirFromPointer $initFile) { return }
     $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
     $backupDir = Join-Path $BackupRoot $ts
     New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
     $manifest = [ordered]@{
         Timestamp             = $ts
+        IsProxyOnlyBackup     = $true
         SteamPath             = $null
         HostsBackedUp         = $false
         ConfigBackedUp        = $false
@@ -635,9 +678,9 @@ function Ensure-ProxyInitialBackup($InetProps) {
         ProxyEnable           = $InetProps.ProxyEnable
     }
     Write-Utf8NoBom (Join-Path $backupDir 'manifest.json') ($manifest | ConvertTo-Json -Depth 4)
-    Write-Utf8NoBom (Join-Path $BackupRoot 'latest.txt') $backupDir
-    Write-Utf8NoBom $initFile $backupDir
-    Write-Info "已自动创建初始代理备份 ($backupDir)，随时可按 [4] 无损还原。"
+    Write-Utf8NoBom (Join-Path $BackupRoot 'latest.txt') $ts
+    Write-Utf8NoBom $initFile $ts
+    Write-Info "已自动创建初始代理备份 ($ts)，随时可按 [4] 无损还原。"
 }
 
 function Invoke-WatchProxy {
@@ -710,22 +753,32 @@ function Invoke-Rollback {
         if ($Mode -ne 'Menu') { exit 1 }
         return
     }
-    $ptr = Join-Path $BackupRoot 'initial.txt'
-    if (-not (Test-Path $ptr)) { $ptr = Join-Path $BackupRoot 'latest.txt' }
-    if (-not (Test-Path $ptr)) {
-        Write-Err '未找到任何备份记录，尚未执行过解锁修改。'
+    $backupDir = Resolve-BackupDirFromPointer (Join-Path $BackupRoot 'initial.txt')
+    if (-not $backupDir) { $backupDir = Resolve-BackupDirFromPointer (Join-Path $BackupRoot 'latest.txt') }
+    if (-not $backupDir) {
+        Write-Err '未找到任何有效备份记录，尚未执行过解锁修改或 backups 目录缺失。'
         if ($Mode -ne 'Menu') { exit 1 }
         return
     }
-    $backupDir = (Get-Content -Path $ptr -Raw).Trim()
     $manifestPath = Join-Path $backupDir 'manifest.json'
-    if (-not (Test-Path $manifestPath)) {
-        Write-Err "备份清单缺失: $manifestPath"
-        if ($Mode -ne 'Menu') { exit 1 }
-        return
-    }
     $m = [System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-    Write-Section "正在无损回滚至原始备份: $($m.Timestamp)"
+    Write-Section "准备无损回滚至原始备份: $($m.Timestamp)"
+
+    if ($Mode -eq 'Menu') {
+        $items = @()
+        if ($m.HostsBackedUp)  { $items += 'hosts 文件 (含原只读属性)' }
+        if ($m.ConfigBackedUp) { $items += 'Steam config.vdf (会先安全退出 Steam)' }
+        $willRestoreProxy = if ($null -ne $m.PSObject.Properties['ProxyOverrideModified']) { [bool]$m.ProxyOverrideModified } else { $true }
+        if ($willRestoreProxy) { $items += '系统代理 ProxyOverride 绕过列表' }
+        if ($null -ne $m.PSObject.Properties['TcpOldAutoTune'] -and $m.TcpOldAutoTune) { $items += 'TCP / Psched / QoS 原始网络参数' }
+        Write-Info ("备份目录: $backupDir")
+        Write-Info ("将还原项: " + ($items -join '、'))
+        $confirm = (Read-Host '确认无损回滚到该初始备份吗？输入 Y 确认，直接回车取消返回菜单').Trim()
+        if ($confirm -notin @('Y', 'y')) {
+            Write-Info '已取消回滚，返回主菜单。'
+            return
+        }
+    }
 
     if ($m.HostsBackedUp -and (Test-Path (Join-Path $backupDir 'hosts.bak'))) {
         if ((Get-Item $HostsFile).Attributes -band [System.IO.FileAttributes]::ReadOnly) {
