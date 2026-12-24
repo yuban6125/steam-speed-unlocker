@@ -506,7 +506,15 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
 # ============================================================
 function Invoke-WatchProxy {
     Write-Section "ProxyOverride 防覆盖守护模式 (每 ${WatchIntervalSec} 秒巡检，按 Ctrl+C 退出)"
-    Write-Info '当 VPN / 代理客户端切换节点重置系统代理绕过列表时，自动补回 Steam 下载 CDN 绕过规则。'
+    Write-Info '作用：如果你同时开着梯子/VPN，且每次开关或切换节点后 Steam 下载又变慢，开启本项可每 3 秒自动补回 Steam 下载绕过规则。'
+    Write-Warn '提示：开启后窗口会保持运行直到按 Ctrl+C 或关闭窗口；如不清楚此项内容，请勿执行。'
+    if ($Mode -eq 'Menu') {
+        $confirm = (Read-Host '确认启动代理绕过守护吗？输入 Y 确认，直接回车取消返回菜单').Trim()
+        if ($confirm -notin @('Y', 'y')) {
+            Write-Info '已取消，返回主菜单。'
+            return
+        }
+    }
     while ($true) {
         try {
             $inet = Get-ItemProperty -Path $InetRegKey -ErrorAction SilentlyContinue
@@ -648,7 +656,7 @@ function Invoke-InteractiveMenu([string]$SteamDir) {
         Write-Host ''
         Write-Host '  [1] 一键解除限速并自动匹配最快节点 (推荐)' -ForegroundColor Green
         Write-Host '  [2] 仅运行全链路诊断 (只读, 不做任何修改)' -ForegroundColor Cyan
-        Write-Host '  [3] 启动代理绕过守护 (防止 VPN 重连后覆写 Steam CDN 绕过规则)' -ForegroundColor Yellow
+        Write-Host '  [3] 启动代理绕过守护 (防 VPN 重连覆写规则；如不清楚此项内容请勿执行)' -ForegroundColor Yellow
         Write-Host '  [4] 一键无损回滚恢复到最初状态' -ForegroundColor Magenta
         Write-Host '  [5] 查看影响 Steam 下载速度的常见原因说明' -ForegroundColor White
         Write-Host '  [0] 退出' -ForegroundColor Gray
