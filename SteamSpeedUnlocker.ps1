@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Steam Speed Unlocker v1.5.2 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
+    Steam Speed Unlocker v1.6 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
 .DESCRIPTION
     常见影响 Steam 下载速度的原因：
       1. hosts 残留旧加速器/改流工具写下的失效 Steam CDN 回环劫持 (如 127.0.0.249 黑洞)。
@@ -27,53 +27,49 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.5.2'
+$ScriptVersion = '1.6'
 $ScriptRoot    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BackupRoot    = Join-Path $ScriptRoot 'backups'
 $HostsFile     = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $InetRegKey    = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 $PschedRegKey  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Psched'
 
-# 仅绕过纯游戏内容分发 CDN，保留 store.steampowered.com 与 steamcommunity.com 继续走代理
+# 仅绕过 Steam 专属游戏内容分发 CDN，保留 store.steampowered.com 与 steamcommunity.com 继续走代理
 $SteamCdnBypassList = @(
     '*.steamcontent.com',
     '*.content.steamchina.com',
     '*.cs.steampowered.com',
     'dl.steam.clngaa.com',
-    '*.eccdnx.com',
+    'st.dl.eccdnx.com',
     'st.dl.bscstorage.net',
-    '*.pphimalayanrt.com',
+    'xz.pphimalayanrt.com',
     'steampipe.steamcontent.tnkjmec.com',
-    '*.8686c.com',
+    'cdn.mileweb.cs.steampowered.com.8686c.com',
     'steampipe.akamaized.net',
     'steampipe-kr.akamaized.net',
     'steampipe-partner.akamaized.net',
     'f3b7q2p3.ssl.hwcdn.net',
     '*.steam-dns.top.comcast.net',
-    '*.qtlglb.com'
+    'steam.eca.qtlglb.com',
+    'steam.naeu.qtlglb.com',
+    'steam.ru.qtlglb.com'
 )
 
 $SteamCdnHostsPattern = '(?i)(#SteamCDN_Redir|steamcontent\.com|content\.steamchina\.com|cs\.steampowered\.com|dl\.steam\.clngaa\.com|st\.dl\.eccdnx\.com|st\.dl\.bscstorage\.net|xz\.pphimalayanrt\.com|tnkjmec\.com|steampipe.*\.akamaized\.net|f3b7q2p3\.ssl\.hwcdn\.net|steam-dns\.top\.comcast\.net|steam\..*\.qtlglb\.com|steam\.cdn\.(on\.net|orcon\.net\.nz|slingshot\.co\.nz|webra\.ru))'
 
 $CellIdCandidates = @(
-    @{ CellID = 47;  Name = '中国-上海 (st.dl.eccdnx.com)';   Host = 'st.dl.eccdnx.com';             Port = 80;  Domestic = $true  },
-    @{ CellID = 48;  Name = '中国-北京 (dl.steam.clngaa.com)'; Host = 'dl.steam.clngaa.com';          Port = 80;  Domestic = $true  },
-    @{ CellID = 208; Name = '中国-华南 (xz.pphimalayanrt.com)'; Host = 'xz.pphimalayanrt.com';        Port = 80;  Domestic = $true  },
-    @{ CellID = 62;  Name = '中国-香港 (hkg1.steamcontent)';   Host = 'cache1-hkg1.steamcontent.com'; Port = 443; Domestic = $false },
-    @{ CellID = 45;  Name = '新加坡 (sgp1.steamcontent)';      Host = 'cache1-sgp1.steamcontent.com'; Port = 443; Domestic = $false },
-    @{ CellID = 32;  Name = '日本-东京 (tyo3.steamcontent)';   Host = 'cache1-tyo3.steamcontent.com'; Port = 443; Domestic = $false }
+    @{ CellID = 47;  Name = '中国-上海 (st.dl.eccdnx.com)';   Host = 'st.dl.eccdnx.com';             Port = 80  },
+    @{ CellID = 48;  Name = '中国-北京 (dl.steam.clngaa.com)'; Host = 'dl.steam.clngaa.com';          Port = 80  },
+    @{ CellID = 208; Name = '中国-华南 (xz.pphimalayanrt.com)'; Host = 'xz.pphimalayanrt.com';        Port = 80  },
+    @{ CellID = 62;  Name = '中国-香港 (hkg1.steamcontent)';   Host = 'cache1-hkg1.steamcontent.com'; Port = 443 },
+    @{ CellID = 45;  Name = '新加坡 (sgp1.steamcontent)';      Host = 'cache1-sgp1.steamcontent.com'; Port = 443 },
+    @{ CellID = 32;  Name = '日本-东京 (tyo3.steamcontent)';   Host = 'cache1-tyo3.steamcontent.com'; Port = 443 }
 )
 
-$CellIdMap = @{
-    0   = 'Auto (Steam 自动选择)'
-    32  = '日本-东京'
-    45  = '新加坡'
-    47  = '中国-上海 (st.dl.eccdnx.com)'
-    48  = '中国-北京 (dl.steam.clngaa.com)'
-    62  = '中国-香港'
-    137 = '中国-华中'
-    138 = '中国-华南'
-    208 = '中国-华南 (xz.pphimalayanrt.com)'
+function Get-CellIdName([int]$Id) {
+    if ($Id -eq 0) { return 'Auto (Steam 自动选择)' }
+    foreach ($c in $CellIdCandidates) { if ($c.CellID -eq $Id) { return $c.Name } }
+    return "CellID $Id"
 }
 
 # ============================================================
@@ -174,6 +170,14 @@ function Stop-SteamGracefully([string]$SteamDir) {
     return $true
 }
 
+function Start-SteamNormalUser([string]$SteamDir) {
+    $exe = Join-Path $SteamDir 'steam.exe'
+    if (-not (Test-Path $exe)) { return $false }
+    # 通过 explorer.exe 以当前普通用户权限启动 Steam，避免继承管理员权限导致语音热键/OBS/拖拽受 UIPI 隔离
+    Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $exe + '"')
+    return $true
+}
+
 function Test-TcpPortLatency([string]$IP, [int]$Port = 80, [int]$TimeoutMs = 1500) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $client = New-Object System.Net.Sockets.TcpClient
@@ -220,11 +224,10 @@ function Select-FastestSteamCellID {
             $avg = [math]::Round(($samples | Measure-Object -Average).Average, 1)
             Write-Ok ("{0,-36} -> {1,-16} 平均延迟 {2,5} ms (CellID {3})" -f $c.Name, $ip, $avg, $c.CellID)
             $results += [PSCustomObject]@{
-                CellID   = $c.CellID
-                Name     = $c.Name
-                IP       = $ip
-                AvgMs    = $avg
-                Domestic = $c.Domestic
+                CellID = $c.CellID
+                Name   = $c.Name
+                IP     = $ip
+                AvgMs  = $avg
             }
         } else {
             Write-Warn ("{0,-36} -> {1,-16} 不可达 (CellID {2})" -f $c.Name, $ip, $c.CellID)
@@ -239,10 +242,6 @@ function Select-FastestSteamCellID {
     Write-Host ('-' * 68) -ForegroundColor DarkGray
     Write-Ok ("自动匹配最快节点: {0} -> CellID {1} ({2} ms)" -f $best.Name, $best.CellID, $best.AvgMs)
     return $best.CellID
-}
-
-function Test-SteamCdnHealth {
-    [void](Select-FastestSteamCellID)
 }
 
 # ============================================================
@@ -405,7 +404,7 @@ function Invoke-Diagnose([string]$SteamDir) {
         Write-Pass '未检测到第三方网卡限流服务'
     }
 
-    Test-SteamCdnHealth
+    [void](Select-FastestSteamCellID)
 
     Write-Host ''
     if ($errCount -eq 0 -and $warnCount -eq 0) {
@@ -447,143 +446,148 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
         $tcpOldRsc = $off.ReceiveSegmentCoalescing.ToString().ToLowerInvariant()
     } catch {}
 
+    $inetInit = Get-ItemProperty -Path $InetRegKey -ErrorAction SilentlyContinue
     $manifest = [ordered]@{
-        Timestamp            = $ts
-        SteamPath            = $SteamDir
-        HostsBackedUp        = $false
-        HostsWasReadOnly     = [bool]((Test-Path $HostsFile) -and ((Get-Item $HostsFile).Attributes -band [System.IO.FileAttributes]::ReadOnly))
-        ConfigBackedUp       = $false
-        ProxyOverrideExisted = $false
-        ProxyOverride        = $null
-        ProxyEnable          = $null
-        PschedKeyExisted     = $pschedExisted
-        PschedOldValue       = $pschedOldVal
-        TcpOldAutoTune       = $tcpOldAT
-        TcpOldRss            = $tcpOldRss
-        TcpOldRsc            = $tcpOldRsc
-        RemovedQosPolicies   = @()
+        Timestamp             = $ts
+        SteamPath             = $SteamDir
+        HostsBackedUp         = $false
+        HostsWasReadOnly      = [bool]((Test-Path $HostsFile) -and ((Get-Item $HostsFile).Attributes -band [System.IO.FileAttributes]::ReadOnly))
+        ConfigBackedUp        = $false
+        ProxyOverrideModified = $false
+        ProxyOverrideExisted  = [bool]($null -ne $inetInit.PSObject.Properties['ProxyOverride'])
+        ProxyOverride         = $inetInit.ProxyOverride
+        ProxyEnable           = $inetInit.ProxyEnable
+        PschedKeyExisted      = $pschedExisted
+        PschedOldValue        = $pschedOldVal
+        TcpOldAutoTune        = $tcpOldAT
+        TcpOldRss             = $tcpOldRss
+        TcpOldRsc             = $tcpOldRsc
+        RemovedQosPolicies    = @()
     }
 
-    # 步骤 1: 备份并清理 hosts 失效 Steam CDN 劫持
-    Write-Section '步骤 1/5: 备份并清理 hosts 失效 Steam CDN 劫持规则'
-    if (Test-Path $HostsFile) {
-        Copy-Item -Path $HostsFile -Destination (Join-Path $backupDir 'hosts.bak') -Force
-        $manifest.HostsBackedUp = $true
-        $kept = New-Object System.Collections.Generic.List[string]
-        $removed = 0
-        foreach ($line in [System.IO.File]::ReadAllLines($HostsFile)) {
-            if (Test-IsHijackedHostsLine $line) { $removed++; continue }
-            [void]$kept.Add($line)
-        }
-        if ($removed -gt 0) {
-            if ($manifest.HostsWasReadOnly) { Set-ItemProperty -Path $HostsFile -Name IsReadOnly -Value $false }
-            Write-Utf8NoBom $HostsFile (($kept -join "`r`n") + "`r`n")
-            Write-Ok "已移除 $removed 条失效 Steam CDN 劫持记录"
-        } else {
-            Write-Ok 'hosts 文件已干净，无需清理'
-        }
-    }
-    Clear-DnsClientCache -ErrorAction SilentlyContinue
-    Write-Ok '已刷新 DNS 缓存'
-
-    # 步骤 2: 系统代理绕过纯下载 CDN
-    Write-Section '步骤 2/5: 配置系统代理 ProxyOverride 绕过 Steam 纯下载 CDN'
-    $inet = Get-ItemProperty -Path $InetRegKey -ErrorAction SilentlyContinue
-    $manifest.ProxyEnable          = $inet.ProxyEnable
-    $manifest.ProxyOverrideExisted = [bool]($null -ne $inet.PSObject.Properties['ProxyOverride'])
-    $manifest.ProxyOverride        = $inet.ProxyOverride
-    $merge = Get-MergedProxyOverride $inet.ProxyOverride
-    if ($merge.Added.Count -gt 0) {
-        Set-ItemProperty -Path $InetRegKey -Name 'ProxyOverride' -Value $merge.Merged
-        Notify-WinInetProxyChanged
-        Write-Ok "已追加 $($merge.Added.Count) 个纯下载 CDN 绕过规则 (商店与社区仍走代理)"
-    } else {
-        Write-Ok 'ProxyOverride 已包含全部 Steam 下载 CDN 绕过项'
-    }
-
-    # 步骤 3: 自动测速匹配最快节点并优化 config.vdf
-    if ($TargetCellID -lt 0) {
-        $TargetCellID = Select-FastestSteamCellID
-    }
-    Write-Section '步骤 3/5: 优化 Steam config.vdf (清限速 + 写入最快下载节点)'
+    # try/finally 确保即使中途发生异常中断，备份清单也必然落盘以便 [4] 一键回滚
     $wasRunning = $false
-    if ($SteamDir) {
-        $wasRunning = Stop-SteamGracefully $SteamDir
-        $cfgPath = Join-Path $SteamDir 'config\config.vdf'
-        if (Test-Path $cfgPath) {
-            Copy-Item -Path $cfgPath -Destination (Join-Path $backupDir 'config.vdf.bak') -Force
-            $manifest.ConfigBackedUp = $true
-            $cfg = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
-            $changed = $false
-            foreach ($k in @('DownloadThrottleKbps', 'ThrottleDownloadsWhileStreaming')) {
-                if ($cfg -match "`"$k`"\s+`"[^`"]+`"") {
-                    $cfg = [regex]::Replace($cfg, "(`"$k`"\s+)`"[^`"]+`"", '${1}"0"')
-                    $changed = $true
-                }
+    try {
+        # 步骤 1: 备份并清理 hosts 失效 Steam CDN 劫持
+        Write-Section '步骤 1/5: 备份并清理 hosts 失效 Steam CDN 劫持规则'
+        if (Test-Path $HostsFile) {
+            Copy-Item -Path $HostsFile -Destination (Join-Path $backupDir 'hosts.bak') -Force
+            $manifest.HostsBackedUp = $true
+            $kept = New-Object System.Collections.Generic.List[string]
+            $removed = 0
+            foreach ($line in [System.IO.File]::ReadAllLines($HostsFile)) {
+                if (Test-IsHijackedHostsLine $line) { $removed++; continue }
+                [void]$kept.Add($line)
             }
-            if ($TargetCellID -eq 0) {
-                if ($cfg -match '"CellIDServerOverride"\s+"[^"]+"') {
-                    $cfg = [regex]::Replace($cfg, '[\t ]*"CellIDServerOverride"\s+"[^"]+"\r?\n', '')
-                    $changed = $true
-                    Write-Ok '已切换为自动选择下载区域'
-                }
+            if ($removed -gt 0) {
+                if ($manifest.HostsWasReadOnly) { Set-ItemProperty -Path $HostsFile -Name IsReadOnly -Value $false }
+                Write-Utf8NoBom $HostsFile (($kept -join "`r`n") + "`r`n")
+                Write-Ok "已移除 $removed 条失效 Steam CDN 劫持记录"
             } else {
-                if ($cfg -match '"CellIDServerOverride"\s+"[^"]+"') {
-                    $cfg = [regex]::Replace($cfg, '("CellIDServerOverride"\s+)"[^"]+"', "`${1}`"$TargetCellID`"")
-                    $changed = $true
-                } elseif ($cfg -match '([\t ]*)("CurrentCellID"\s+"[^"]+")') {
-                    $cfg = [regex]::Replace($cfg, '([\t ]*)("CurrentCellID"\s+"[^"]+")', "$($Matches[1])`"CellIDServerOverride`"`t`t`"$TargetCellID`"`r`n`${1}`${2}", 1)
-                    $changed = $true
-                }
-                if ($cfg -match '"CurrentCellID"\s+"[^"]+"') {
-                    $cfg = [regex]::Replace($cfg, '("CurrentCellID"\s+)"[^"]+"', "`${1}`"$TargetCellID`"")
-                    $changed = $true
-                }
-                $desc = if ($CellIdMap.ContainsKey($TargetCellID)) { $CellIdMap[$TargetCellID] } else { "CellID $TargetCellID" }
-                Write-Ok "已设置下载区域: $TargetCellID -> $desc"
+                Write-Ok 'hosts 文件已干净，无需清理'
             }
-            if ($changed) { Write-Utf8NoBom $cfgPath $cfg; Write-Ok '已写入优化后的 config.vdf' }
         }
-    } else {
-        Write-Warn '未检测到 Steam 目录，跳过 config.vdf 修改'
+        Clear-DnsClientCache -ErrorAction SilentlyContinue
+        Write-Ok '已刷新 DNS 缓存'
+
+        # 步骤 2: 仅当系统代理已开启时配置 ProxyOverride 绕过 Steam 专属下载 CDN
+        Write-Section '步骤 2/5: 检查系统代理并绕过 Steam 专属下载 CDN'
+        if ($inetInit.ProxyEnable -eq 1) {
+            $merge = Get-MergedProxyOverride $inetInit.ProxyOverride
+            if ($merge.Added.Count -gt 0) {
+                Set-ItemProperty -Path $InetRegKey -Name 'ProxyOverride' -Value $merge.Merged
+                Notify-WinInetProxyChanged
+                $manifest.ProxyOverrideModified = $true
+                Write-Ok "已追加 $($merge.Added.Count) 个 Steam 专属下载 CDN 绕过规则 (商店与社区仍走代理)"
+            } else {
+                Write-Ok 'ProxyOverride 已包含全部 Steam 下载 CDN 绕过项'
+            }
+        } else {
+            Write-Ok '系统代理未开启 (纯直连模式)，无需改动 ProxyOverride'
+        }
+
+        # 步骤 3: 自动测速匹配最快节点并优化 config.vdf
+        if ($TargetCellID -lt 0) {
+            $TargetCellID = Select-FastestSteamCellID
+        }
+        Write-Section '步骤 3/5: 优化 Steam config.vdf (清限速 + 写入最快下载节点)'
+        if ($SteamDir) {
+            $wasRunning = Stop-SteamGracefully $SteamDir
+            $cfgPath = Join-Path $SteamDir 'config\config.vdf'
+            if (Test-Path $cfgPath) {
+                Copy-Item -Path $cfgPath -Destination (Join-Path $backupDir 'config.vdf.bak') -Force
+                $manifest.ConfigBackedUp = $true
+                $cfg = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+                $changed = $false
+                foreach ($k in @('DownloadThrottleKbps', 'ThrottleDownloadsWhileStreaming')) {
+                    if ($cfg -match "`"$k`"\s+`"[^`"]+`"") {
+                        $cfg = [regex]::Replace($cfg, "(`"$k`"\s+)`"[^`"]+`"", '${1}"0"')
+                        $changed = $true
+                    }
+                }
+                if ($TargetCellID -eq 0) {
+                    if ($cfg -match '"CellIDServerOverride"\s+"[^"]+"') {
+                        $cfg = [regex]::Replace($cfg, '[\t ]*"CellIDServerOverride"\s+"[^"]+"\r?\n', '')
+                        $changed = $true
+                        Write-Ok '已切换为自动选择下载区域'
+                    }
+                } else {
+                    if ($cfg -match '"CellIDServerOverride"\s+"[^"]+"') {
+                        $cfg = [regex]::Replace($cfg, '("CellIDServerOverride"\s+)"[^"]+"', "`${1}`"$TargetCellID`"")
+                        $changed = $true
+                    } elseif ($cfg -match '([\t ]*)("CurrentCellID"\s+"[^"]+")') {
+                        $cfg = [regex]::Replace($cfg, '([\t ]*)("CurrentCellID"\s+"[^"]+")', "$($Matches[1])`"CellIDServerOverride`"`t`t`"$TargetCellID`"`r`n`${1}`${2}", 1)
+                        $changed = $true
+                    }
+                    if ($cfg -match '"CurrentCellID"\s+"[^"]+"') {
+                        $cfg = [regex]::Replace($cfg, '("CurrentCellID"\s+)"[^"]+"', "`${1}`"$TargetCellID`"")
+                        $changed = $true
+                    }
+                    Write-Ok ("已设置下载区域: {0} -> {1}" -f $TargetCellID, (Get-CellIdName $TargetCellID))
+                }
+                if ($changed) { Write-Utf8NoBom $cfgPath $cfg; Write-Ok '已写入优化后的 config.vdf' }
+            }
+        } else {
+            Write-Warn '未检测到 Steam 目录，跳过 config.vdf 修改'
+        }
+
+        # 步骤 4: 解除 Windows TCP/Psched/QoS 限速
+        Write-Section '步骤 4/5: 解除 Windows TCP 栈与 QoS 带宽限制'
+        netsh int tcp set global autotuninglevel=normal | Out-Null
+        netsh int tcp set global rss=enabled | Out-Null
+        netsh int tcp set global rsc=enabled | Out-Null
+        Write-Ok 'TCP Auto-Tuning = normal, RSS = enabled, RSC = enabled'
+
+        if (-not (Test-Path $PschedRegKey)) { New-Item -Path $PschedRegKey -Force | Out-Null }
+        Set-ItemProperty -Path $PschedRegKey -Name 'NonBestEffortLimit' -Type DWord -Value 0
+        Write-Ok 'Psched 保留带宽限制已置为 0%'
+
+        foreach ($q in @(Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object {
+            $_.ThrottleRateActionBitsPerSecond -gt 0 -and ($_.AppPathNameMatchCondition -match 'steam' -or $_.Name -match 'steam')
+        })) {
+            $manifest.RemovedQosPolicies += [ordered]@{
+                Name                            = $q.Name
+                AppPathNameMatchCondition       = $q.AppPathNameMatchCondition
+                ThrottleRateActionBitsPerSecond = $q.ThrottleRateActionBitsPerSecond
+                NetworkProfile                  = [string]$q.NetworkProfile
+                PolicyStore                     = [string]$q.PolicyStore
+            }
+            Remove-NetQosPolicy -Name $q.Name -Confirm:$false -ErrorAction SilentlyContinue
+            Write-Ok "已移除 Steam QoS 限速策略: $($q.Name)"
+        }
+    } finally {
+        Write-Utf8NoBom (Join-Path $backupDir 'manifest.json') ($manifest | ConvertTo-Json -Depth 4)
+        Write-Utf8NoBom (Join-Path $BackupRoot 'latest.txt') $backupDir
+        $initFile = Join-Path $BackupRoot 'initial.txt'
+        if (-not (Test-Path $initFile)) { Write-Utf8NoBom $initFile $backupDir }
     }
 
-    # 步骤 4: 解除 Windows TCP/Psched/QoS 限速
-    Write-Section '步骤 4/5: 解除 Windows TCP 栈与 QoS 带宽限制'
-    netsh int tcp set global autotuninglevel=normal | Out-Null
-    netsh int tcp set global rss=enabled | Out-Null
-    netsh int tcp set global rsc=enabled | Out-Null
-    Write-Ok 'TCP Auto-Tuning = normal, RSS = enabled, RSC = enabled'
-
-    if (-not (Test-Path $PschedRegKey)) { New-Item -Path $PschedRegKey -Force | Out-Null }
-    Set-ItemProperty -Path $PschedRegKey -Name 'NonBestEffortLimit' -Type DWord -Value 0
-    Write-Ok 'Psched 保留带宽限制已置为 0%'
-
-    foreach ($q in @(Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object {
-        $_.ThrottleRateActionBitsPerSecond -gt 0 -and ($_.AppPathNameMatchCondition -match 'steam' -or $_.Name -match 'steam')
-    })) {
-        $manifest.RemovedQosPolicies += [ordered]@{
-            Name                            = $q.Name
-            AppPathNameMatchCondition       = $q.AppPathNameMatchCondition
-            ThrottleRateActionBitsPerSecond = $q.ThrottleRateActionBitsPerSecond
-            NetworkProfile                  = [string]$q.NetworkProfile
-            PolicyStore                     = [string]$q.PolicyStore
-        }
-        Remove-NetQosPolicy -Name $q.Name -Confirm:$false -ErrorAction SilentlyContinue
-        Write-Ok "已移除 Steam QoS 限速策略: $($q.Name)"
-    }
-
-    # 保存备份清单与初始快照指针
-    Write-Utf8NoBom (Join-Path $backupDir 'manifest.json') ($manifest | ConvertTo-Json -Depth 4)
-    Write-Utf8NoBom (Join-Path $BackupRoot 'latest.txt') $backupDir
-    $initFile = Join-Path $BackupRoot 'initial.txt'
-    if (-not (Test-Path $initFile)) { Write-Utf8NoBom $initFile $backupDir }
-
-    # 步骤 5: 重启 Steam
+    # 步骤 5: 以普通用户权限重启 Steam
     Write-Section '步骤 5/5: 重启 Steam 使优化生效'
     if ($SteamDir -and (-not $NoRestartSteam)) {
-        $exe = Join-Path $SteamDir 'steam.exe'
-        if (Test-Path $exe) { Start-Process -FilePath $exe; Write-Ok 'Steam 已重新启动，可直接开始下载测试满速。' }
+        if (Start-SteamNormalUser $SteamDir) {
+            Write-Ok 'Steam 已以普通用户权限重新启动，可直接开始下载测试满速。'
+        }
     } elseif ($wasRunning) {
         Write-Info '已指定 -NoRestartSteam，请手动启动 Steam。'
     }
@@ -660,14 +664,17 @@ function Invoke-Rollback {
         Write-Ok '已恢复原 hosts 文件并刷新 DNS 缓存'
     }
 
-    if ($null -ne $m.PSObject.Properties['ProxyOverrideExisted'] -and (-not $m.ProxyOverrideExisted)) {
-        Remove-ItemProperty -Path $InetRegKey -Name 'ProxyOverride' -ErrorAction SilentlyContinue
-        Notify-WinInetProxyChanged
-        Write-Ok '已删除原本不存在的 ProxyOverride 项'
-    } elseif ($null -ne $m.ProxyOverride) {
-        Set-ItemProperty -Path $InetRegKey -Name 'ProxyOverride' -Value $m.ProxyOverride
-        Notify-WinInetProxyChanged
-        Write-Ok '已恢复原 ProxyOverride 绕过列表'
+    $shouldRestoreProxy = if ($null -ne $m.PSObject.Properties['ProxyOverrideModified']) { [bool]$m.ProxyOverrideModified } else { $true }
+    if ($shouldRestoreProxy) {
+        if ($null -ne $m.PSObject.Properties['ProxyOverrideExisted'] -and (-not $m.ProxyOverrideExisted)) {
+            Remove-ItemProperty -Path $InetRegKey -Name 'ProxyOverride' -ErrorAction SilentlyContinue
+            Notify-WinInetProxyChanged
+            Write-Ok '已删除原本不存在的 ProxyOverride 项'
+        } elseif ($null -ne $m.ProxyOverride) {
+            Set-ItemProperty -Path $InetRegKey -Name 'ProxyOverride' -Value $m.ProxyOverride
+            Notify-WinInetProxyChanged
+            Write-Ok '已恢复原 ProxyOverride 绕过列表'
+        }
     }
 
     if ($null -ne $m.PSObject.Properties['TcpOldAutoTune'] -and $m.TcpOldAutoTune) {
@@ -711,8 +718,7 @@ function Invoke-Rollback {
         $wasRunning = Stop-SteamGracefully $m.SteamPath
         Copy-Item -Path (Join-Path $backupDir 'config.vdf.bak') -Destination (Join-Path $m.SteamPath 'config\config.vdf') -Force
         Write-Ok '已恢复原 Steam config.vdf'
-        $exe = Join-Path $m.SteamPath 'steam.exe'
-        if ($wasRunning -and (Test-Path $exe)) { Start-Process -FilePath $exe; Write-Ok '已重新启动 Steam' }
+        if ($wasRunning -and (Start-SteamNormalUser $m.SteamPath)) { Write-Ok '已以普通用户权限重新启动 Steam' }
     }
     Write-Ok '全部配置已 100% 回滚至初始状态。'
 }
