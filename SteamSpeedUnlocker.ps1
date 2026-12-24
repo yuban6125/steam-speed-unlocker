@@ -267,14 +267,30 @@ function Invoke-Diagnose([string]$SteamDir) {
         }
         $logPath = Join-Path $SteamDir 'logs\content_log.txt'
         if (Test-Path $logPath) {
-            $tail = Get-Content -Path $logPath -Tail 250 -ErrorAction SilentlyContinue
-            $proxyHits = ($tail | Select-String -Pattern '/ 127\.0\.0\.1:\d+').Count
-            $deadHits  = ($tail | Select-String -Pattern '127\.0\.0\.249:80').Count
-            $lastRate  = $tail | Select-String -Pattern 'Current download rate:\s+[0-9\.]+\s+Mbps' | Select-Object -Last 1
-            if ($proxyHits -gt 0) { Write-Err "content_log.txt 近期有 $proxyHits 条下载连接被迫经过本地代理 (127.0.0.1)" }
-            else { Write-Ok 'content_log.txt 近期未发现下载连接走本地代理' }
-            if ($deadHits -gt 0) { Write-Err "content_log.txt 近期有 $deadHits 条连接被打入死地址 127.0.0.249:80" }
-            if ($lastRate) { Write-Info ("日志最近速率: {0}" -f $lastRate.Line.Trim()) }
+            $tail = @(Get-Content -Path $logPath -Tail 500 -ErrorAction SilentlyContinue)
+            # 仅分析最近一次 Steam 启动 (最后一条 "Client version:") 之后的日志，避免历史旧记录造成误报
+            $lastStartIdx = -1
+            for ($i = $tail.Count - 1; $i -ge 0; $i--) {
+                if ($tail[$i] -match 'Client version:') { $lastStartIdx = $i; break }
+            }
+            $sessionLog = if ($lastStartIdx -ge 0) { $tail[$lastStartIdx..($tail.Count - 1)] } else { $tail }
+
+            $proxyHits = ($sessionLog | Select-String -Pattern '/ 127\.0\.0\.1:\d+').Count
+            $deadHits  = ($sessionLog | Select-String -Pattern '127\.0\.0\.249:80').Count
+            if ($proxyHits -gt 0) { Write-Err "本次 Steam 启动后有 $proxyHits 条下载连接被迫经过本地代理 (127.0.0.1)" }
+            else { Write-Ok '本次 Steam 启动后未发现下载连接走本地代理' }
+            if ($deadHits -gt 0) { Write-Err "本次 Steam 启动后有 $deadHits 条连接被打入死地址 127.0.0.249:80" }
+
+            $peakMbps = 0.0
+            foreach ($m in ($sessionLog | Select-String -Pattern 'Current download rate:\s+([0-9\.]+)\s+Mbps')) {
+                $r = [double]$m.Matches[0].Groups[1].Value
+                if ($r -gt $peakMbps) { $peakMbps = $r }
+            }
+            if ($peakMbps -gt 0) {
+                Write-Ok ("本次 Steam 会话实测最高下载速率: {0:N2} Mbps (约 {1:N2} MB/s)" -f $peakMbps, ($peakMbps / 8.0))
+            } else {
+                Write-Info '本次 Steam 启动后暂无下载速率记录'
+            }
         }
     }
 
