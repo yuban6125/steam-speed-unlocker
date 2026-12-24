@@ -1,10 +1,10 @@
 @echo off
-:: Steam Speed Unlocker v1.2 Launcher (Pure ASCII + CRLF)
+:: Steam Speed Unlocker v1.3 Launcher (Pure ASCII + CRLF)
 setlocal
 
 set "PS_SCRIPT=%~dp0SteamSpeedUnlocker.ps1"
 if not exist "%PS_SCRIPT%" (
-    echo [Steam Speed Unlocker v1.2] ERROR: SteamSpeedUnlocker.ps1 not found.
+    echo [Steam Speed Unlocker v1.3] ERROR: SteamSpeedUnlocker.ps1 not found.
     echo Please extract the entire ZIP archive to a folder first.
     pause
     exit /b 1
