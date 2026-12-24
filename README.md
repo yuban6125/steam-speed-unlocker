@@ -1,4 +1,4 @@
-# Steam Speed Unlocker (v1.5)
+# Steam Speed Unlocker (v1.5.1)
 
 一个纯本地、开源透明、可 100% 无损恢复的 Windows 脚本工具，用来解决 **Steam 下载速度莫名其妙被锁在 2.5 MB/s（或长期极慢、频繁归零）** 的问题，帮你一键跑满自家实际宽带。
 
@@ -43,7 +43,7 @@
 
 ## 三、怎么使用？（3 步搞定）
 
-1. 前往本仓库右侧的 **[Releases](../../releases)** 页面，下载 **`SteamSpeedUnlocker_v1.5.zip`**。
+1. 前往本仓库右侧的 **[Releases](../../releases)** 页面，下载 **`SteamSpeedUnlocker_v1.5.1.zip`**。
 2. **重要**：右键压缩包选择 **“全部解压缩”** 到任意文件夹（不要在压缩包预览窗口里直接双击）。
 3. 打开解压后的文件夹，**双击 `Run-SteamSpeedUnlocker.bat`**（注意后缀是 `.bat`，不要双击 `.ps1`），在弹出的管理员权限窗口点 **“是”**：
    - 输入 **`1`** 回车 -> 一键解除限速、自动测速匹配最快节点并重启 Steam（推荐）；
