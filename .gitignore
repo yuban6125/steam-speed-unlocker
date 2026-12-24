@@ -1,0 +1,5 @@
+# Local machine backups (NEVER commit personal Steam/hosts backups)
+backups/
+*.bak
+*.log
+*.zip
