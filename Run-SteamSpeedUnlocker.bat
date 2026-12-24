@@ -11,18 +11,19 @@ if not exist "%PS_SCRIPT%" (
 )
 
 net session >nul 2>&1
-if %errorlevel% neq 0 (
-    set "BAT_SELF=%~f0"
-    powershell -NoProfile -Command "Start-Process -FilePath $env:BAT_SELF -Verb RunAs"
-    if %errorlevel% neq 0 (
-        echo [Steam Speed Unlocker v1.9] Administrator elevation was cancelled or blocked.
-        echo Please right-click Run-SteamSpeedUnlocker.bat and choose "Run as administrator".
-        pause
-        exit /b 1
-    )
-    exit /b 0
-)
+if errorlevel 1 goto :ELEVATE
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -Mode Menu
-if %errorlevel% neq 0 pause
-endlocal
+if errorlevel 1 pause
+exit /b %errorlevel%
+
+:ELEVATE
+set "BAT_SELF=%~f0"
+powershell -NoProfile -Command "try { Start-Process -FilePath $env:BAT_SELF -Verb RunAs } catch { exit 1 }"
+if errorlevel 1 (
+    echo [Steam Speed Unlocker v1.9] Administrator elevation was cancelled or blocked.
+    echo Please right-click Run-SteamSpeedUnlocker.bat and choose "Run as administrator".
+    pause
+    exit /b 1
+)
+exit /b 0
