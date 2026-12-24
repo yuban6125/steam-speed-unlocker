@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Steam Speed Unlocker v1.3 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
+    Steam Speed Unlocker v1.4 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
 .DESCRIPTION
     常见影响 Steam 下载速度的原因：
       1. hosts 残留旧加速器/改流工具写下的失效 Steam CDN 回环劫持 (如 127.0.0.249 黑洞)。
@@ -27,7 +27,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.3'
+$ScriptVersion = '1.4'
 $ScriptRoot    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BackupRoot    = Join-Path $ScriptRoot 'backups'
 $HostsFile     = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
@@ -632,16 +632,16 @@ function Invoke-Rollback {
 # 5. 说明与交互菜单
 # ============================================================
 function Show-SpeedBottleneckGuide {
-    Write-Section "Steam 下载限速常见原因与排查说明 (v$ScriptVersion)"
+    Write-Host '[常见导致 Steam 下载限速的原因]' -ForegroundColor Yellow
     @(
-        '1. [可自动修复] hosts 残留失效 Steam CDN 劫持记录 (旧加速器/改流工具留下的 127.0.0.x 黑洞，导致 0 B/s)',
-        '2. [可自动修复] VPN/系统代理接管了 Steam 下载流量 (常精准锁 2.5 MB/s；若开 TUN 模式需切回系统代理或直连分流)',
-        '3. [可自动修复] Steam 下载区域锁定在海外慢速节点 (如东京/欧美，本工具会自动测速并切换至最快节点)',
-        '4. [可自动修复] Steam 客户端内误开下载限速 (DownloadThrottleKbps / 流式传输限速)',
-        '5. [可自动修复] Windows TCP 自动调谐被禁用 / RSS / RSC / Psched / NetQosPolicy 限速',
-        '6. [诊断自动提醒] 第三方网卡限流服务 (Killer / cFosSpeed / GameFirst / SmartByte)，需在对应面板关闭',
-        '7. [物理/硬件边界] 机械硬盘解压锯齿掉速、弱 Wi-Fi 协商速率低、路由器/校园网/宽带套餐硬上限'
-    ) | ForEach-Object { Write-Host $_ -ForegroundColor White }
+        '  1. [可自动修复] hosts 残留失效 Steam CDN 劫持记录 (旧加速器/改流工具留下的 127.0.0.x 黑洞，导致 0 B/s)',
+        '  2. [可自动修复] VPN/系统代理接管了 Steam 下载流量 (常精准锁 2.5 MB/s；若开 TUN 模式需切回系统代理或直连分流)',
+        '  3. [可自动修复] Steam 下载区域锁定在海外慢速节点 (如东京/欧美，本工具会自动测速并切换至最快节点)',
+        '  4. [可自动修复] Steam 客户端内误开下载限速 (DownloadThrottleKbps / 流式传输限速)',
+        '  5. [可自动修复] Windows TCP 自动调谐被禁用 / RSS / RSC / Psched / NetQosPolicy 限速',
+        '  6. [诊断自动提醒] 第三方网卡限流服务 (Killer / cFosSpeed / GameFirst / SmartByte)，需在对应面板关闭',
+        '  7. [物理/硬件边界] 机械硬盘解压锯齿掉速、弱 Wi-Fi 协商速率低、路由器/校园网/宽带套餐硬上限'
+    ) | ForEach-Object { Write-Host $_ -ForegroundColor Gray }
 }
 
 function Invoke-InteractiveMenu([string]$SteamDir) {
@@ -654,19 +654,20 @@ function Invoke-InteractiveMenu([string]$SteamDir) {
         Write-Host "  当前权限: $perm" -ForegroundColor Gray
         Write-Host '====================================================================' -ForegroundColor DarkCyan
         Write-Host ''
+        Show-SpeedBottleneckGuide
+        Write-Host ''
+        Write-Host ('-' * 68) -ForegroundColor DarkGray
         Write-Host '  [1] 一键解除限速并自动匹配最快节点 (推荐)' -ForegroundColor Green
         Write-Host '  [2] 仅运行全链路诊断 (只读, 不做任何修改)' -ForegroundColor Cyan
         Write-Host '  [3] 启动代理绕过守护 (防 VPN 重连覆写规则；如不清楚此项内容请勿执行)' -ForegroundColor Yellow
         Write-Host '  [4] 一键无损回滚恢复到最初状态' -ForegroundColor Magenta
-        Write-Host '  [5] 查看影响 Steam 下载速度的常见原因说明' -ForegroundColor White
         Write-Host '  [0] 退出' -ForegroundColor Gray
         Write-Host ''
-        switch ((Read-Host '请输入选项编号 [0-5]').Trim()) {
+        switch ((Read-Host '请输入选项编号 [0-4]').Trim()) {
             '1' { Invoke-Unlock $SteamDir -1; Read-Host "`n按回车返回主菜单" | Out-Null }
             '2' { Invoke-Diagnose $SteamDir;  Read-Host "`n按回车返回主菜单" | Out-Null }
             '3' { Invoke-WatchProxy;          Read-Host "`n按回车返回主菜单" | Out-Null }
             '4' { Invoke-Rollback;            Read-Host "`n按回车返回主菜单" | Out-Null }
-            '5' { Show-SpeedBottleneckGuide;  Read-Host "`n按回车返回主菜单" | Out-Null }
             '0' { return }
             default { Write-Warn '无效选项，请重新输入。'; Start-Sleep -Seconds 1 }
         }
