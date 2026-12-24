@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Steam Speed Unlocker v1.7 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
+    Steam Speed Unlocker v1.8 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
 .DESCRIPTION
     常见影响 Steam 下载速度的原因：
       1. hosts 残留旧加速器/改流工具写下的失效 Steam CDN 回环劫持 (如 127.0.0.249 黑洞)。
@@ -22,12 +22,13 @@ param(
     [int]$CellID = -1,
     [string]$SteamPath = '',
     [switch]$NoRestartSteam,
+    [ValidateRange(1, 3600)]
     [int]$WatchIntervalSec = 3
 )
 
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.7'
+$ScriptVersion = '1.8'
 $ScriptRoot    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BackupRoot    = Join-Path $ScriptRoot 'backups'
 $HostsFile     = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
@@ -136,10 +137,16 @@ function Notify-WinInetProxyChanged {
 function Get-MergedProxyOverride([string]$Current) {
     $list = New-Object System.Collections.Generic.List[string]
     $seen = @{}
+    $hasLocal = $false
     if (-not [string]::IsNullOrWhiteSpace($Current)) {
         foreach ($item in ($Current -split ';')) {
             $t = $item.Trim()
-            if ($t -ne '') { [void]$list.Add($t); $seen[$t.ToLowerInvariant()] = $true }
+            if ($t -eq '') { continue }
+            if ($t -ieq '<local>') { $hasLocal = $true; continue }
+            if (-not $seen.ContainsKey($t.ToLowerInvariant())) {
+                [void]$list.Add($t)
+                $seen[$t.ToLowerInvariant()] = $true
+            }
         }
     }
     $added = @()
@@ -149,6 +156,8 @@ function Get-MergedProxyOverride([string]$Current) {
             $added += $d
         }
     }
+    # 按微软 WinINet 规范保持 <local> 始终位于末尾，不影响局域网/内网直连
+    if ($hasLocal) { [void]$list.Add('<local>') }
     return [PSCustomObject]@{ Merged = ($list -join ';'); Added = $added }
 }
 
@@ -609,10 +618,32 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
 # ============================================================
 # 3. ProxyOverride 防覆盖守护模式
 # ============================================================
+function Ensure-ProxyInitialBackup($InetProps) {
+    $initFile = Join-Path $BackupRoot 'initial.txt'
+    if (Test-Path $initFile) { return }
+    $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $backupDir = Join-Path $BackupRoot $ts
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    $manifest = [ordered]@{
+        Timestamp             = $ts
+        SteamPath             = $null
+        HostsBackedUp         = $false
+        ConfigBackedUp        = $false
+        ProxyOverrideModified = $true
+        ProxyOverrideExisted  = [bool]($null -ne $InetProps.PSObject.Properties['ProxyOverride'])
+        ProxyOverride         = $InetProps.ProxyOverride
+        ProxyEnable           = $InetProps.ProxyEnable
+    }
+    Write-Utf8NoBom (Join-Path $backupDir 'manifest.json') ($manifest | ConvertTo-Json -Depth 4)
+    Write-Utf8NoBom (Join-Path $BackupRoot 'latest.txt') $backupDir
+    Write-Utf8NoBom $initFile $backupDir
+    Write-Info "已自动创建初始代理备份 ($backupDir)，随时可按 [4] 无损还原。"
+}
+
 function Invoke-WatchProxy {
-    Write-Section "ProxyOverride 防覆盖守护模式 (每 ${WatchIntervalSec} 秒巡检，按 Ctrl+C 退出)"
-    Write-Info '作用：如果你同时开着梯子/VPN，且每次开关或切换节点后 Steam 下载又变慢，开启本项可每 3 秒自动补回 Steam 下载绕过规则。'
-    Write-Warn '提示：开启后窗口会保持运行直到按 Ctrl+C 或关闭窗口；如不清楚此项内容，请勿执行。'
+    Write-Section "ProxyOverride 防覆盖守护模式 (每 ${WatchIntervalSec} 秒巡检)"
+    Write-Info '作用：如果你同时开着梯子/VPN，且每次开关或切换节点后 Steam 下载又变慢，开启本项可自动补回 Steam 下载绕过规则。'
+    Write-Warn '提示：开启后窗口会保持运行，按 Q 键或 Ctrl+C 可随时停止；如不清楚此项内容，请勿执行。'
     if ($Mode -eq 'Menu') {
         $confirm = (Read-Host '确认启动代理绕过守护吗？输入 Y 确认，直接回车取消返回菜单').Trim()
         if ($confirm -notin @('Y', 'y')) {
@@ -620,21 +651,53 @@ function Invoke-WatchProxy {
             return
         }
     }
-    while ($true) {
+    Write-Ok "守护已启动（每 ${WatchIntervalSec} 秒巡检一次）。按 Q 键可随时优雅停止并返回主菜单..."
+
+    $rewriteTimes = New-Object System.Collections.Generic.List[datetime]
+    $running = $true
+    while ($running) {
         try {
             $inet = Get-ItemProperty -Path $InetRegKey -ErrorAction SilentlyContinue
             if ($inet.ProxyEnable -eq 1) {
                 $res = Get-MergedProxyOverride $inet.ProxyOverride
                 if ($res.Added.Count -gt 0) {
+                    $now = Get-Date
+                    # 防抢写熔断：清理 60 秒前的计数，若 60 秒内连续冲突 >= 5 次则自动停机避免干扰其他软件
+                    for ($i = $rewriteTimes.Count - 1; $i -ge 0; $i--) {
+                        if (($now - $rewriteTimes[$i]).TotalSeconds -gt 60) { $rewriteTimes.RemoveAt($i) }
+                    }
+                    if ($rewriteTimes.Count -ge 5) {
+                        Write-Warn '检测到代理软件在持续强锁并覆写 ProxyOverride (60 秒内已连续冲突 5 次)。'
+                        Write-Warn '为避免频繁刷新代理影响浏览器及其他联网软件，守护已自动熔断停止。'
+                        Write-Info '建议改在代理软件内置分流规则中将 Steam CDN 域名设为直连 (DIRECT)。'
+                        return
+                    }
+                    Ensure-ProxyInitialBackup $inet
                     Set-ItemProperty -Path $InetRegKey -Name 'ProxyOverride' -Value $res.Merged
                     Notify-WinInetProxyChanged
-                    Write-Ok ("[{0}] 检测到代理覆写，已补回 {1} 条 Steam CDN 绕过规则。" -f (Get-Date -Format 'HH:mm:ss'), $res.Added.Count)
+                    [void]$rewriteTimes.Add($now)
+                    Write-Ok ("[{0}] 检测到代理覆写，已补回 {1} 条 Steam CDN 绕过规则。" -f $now.ToString('HH:mm:ss'), $res.Added.Count)
                 }
             }
         } catch {
             Write-Warn "巡检异常: $($_.Exception.Message)"
         }
-        Start-Sleep -Seconds $WatchIntervalSec
+
+        # 分段短休眠以便按 Q / Esc 立即优雅退出返回主菜单
+        $until = (Get-Date).AddSeconds($WatchIntervalSec)
+        while ((Get-Date) -lt $until) {
+            try {
+                if (-not [Console]::IsInputRedirected -and [Console]::KeyAvailable) {
+                    $k = [Console]::ReadKey($true)
+                    if ($k.Key -eq [ConsoleKey]::Q -or $k.Key -eq [ConsoleKey]::Escape) {
+                        Write-Info '已收到停止指令，退出代理绕过守护。'
+                        $running = $false
+                        break
+                    }
+                }
+            } catch {}
+            Start-Sleep -Milliseconds 200
+        }
     }
 }
 
