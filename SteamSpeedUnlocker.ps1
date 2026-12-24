@@ -12,13 +12,14 @@
       7. 硬件/物理边界：硬盘解压瓶颈、弱 Wi-Fi、路由器/校园网/宽带套餐上限。
 
     安全说明：纯本地配置诊断与修复脚本，无联网下载、无后台常驻、无开机自启、不读取账号密码。
-    所有改动均先完整备份至同级 backups 目录，可随时按 [7] 或 -Mode Rollback 无损还原。
+    解锁时自动对候选节点测速并匹配延迟最低的高速节点；所有改动均先完整备份至同级 backups 目录，随时可按 [4] 或 -Mode Rollback 无损还原。
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('Menu', 'Diagnose', 'Unlock', 'WatchProxy', 'Rollback')]
     [string]$Mode = 'Unlock',
-    [int]$CellID = 47,
+    # -1 = 自动测速匹配最快下载节点；0 = Steam自动；也可手动指定如 47/48/208
+    [int]$CellID = -1,
     [string]$SteamPath = '',
     [switch]$NoRestartSteam,
     [int]$WatchIntervalSec = 3
@@ -54,12 +55,25 @@ $SteamCdnBypassList = @(
 
 $SteamCdnHostsPattern = '(?i)(#SteamCDN_Redir|steamcontent\.com|content\.steamchina\.com|cs\.steampowered\.com|dl\.steam\.clngaa\.com|st\.dl\.eccdnx\.com|st\.dl\.bscstorage\.net|xz\.pphimalayanrt\.com|tnkjmec\.com|steampipe.*\.akamaized\.net|f3b7q2p3\.ssl\.hwcdn\.net|steam-dns\.top\.comcast\.net|steam\..*\.qtlglb\.com|steam\.cdn\.(on\.net|orcon\.net\.nz|slingshot\.co\.nz|webra\.ru))'
 
+$CellIdCandidates = @(
+    @{ CellID = 47;  Name = '中国-上海 (st.dl.eccdnx.com)';   Host = 'st.dl.eccdnx.com';             Port = 80;  Domestic = $true  },
+    @{ CellID = 48;  Name = '中国-北京 (dl.steam.clngaa.com)'; Host = 'dl.steam.clngaa.com';          Port = 80;  Domestic = $true  },
+    @{ CellID = 208; Name = '中国-华南 (xz.pphimalayanrt.com)'; Host = 'xz.pphimalayanrt.com';        Port = 80;  Domestic = $true  },
+    @{ CellID = 62;  Name = '中国-香港 (hkg1.steamcontent)';   Host = 'cache1-hkg1.steamcontent.com'; Port = 443; Domestic = $false },
+    @{ CellID = 45;  Name = '新加坡 (sgp1.steamcontent)';      Host = 'cache1-sgp1.steamcontent.com'; Port = 443; Domestic = $false },
+    @{ CellID = 32;  Name = '日本-东京 (tyo3.steamcontent)';   Host = 'cache1-tyo3.steamcontent.com'; Port = 443; Domestic = $false }
+)
+
 $CellIdMap = @{
-    0   = 'Auto (自动按真实出口 IP 选择)'
-    47  = 'China - Shanghai (上海高速直连 CDN)'
-    48  = 'China - Beijing (北京高速直连 CDN)'
-    137 = 'China - Central (华中高速直连 CDN)'
-    138 = 'China - South (华南高速直连 CDN)'
+    0   = 'Auto (Steam 自动选择)'
+    32  = '日本-东京'
+    45  = '新加坡'
+    47  = '中国-上海 (st.dl.eccdnx.com)'
+    48  = '中国-北京 (dl.steam.clngaa.com)'
+    62  = '中国-香港'
+    137 = '中国-华中'
+    138 = '中国-华南'
+    208 = '中国-华南 (xz.pphimalayanrt.com)'
 }
 
 # ============================================================
@@ -173,26 +187,58 @@ function Test-TcpPortLatency([string]$IP, [int]$Port = 80, [int]$TimeoutMs = 150
     }
 }
 
-function Test-SteamCdnHealth {
-    Write-Section 'Steam 国内高速 CDN 真实解析与延迟探测 (绕过本地 hosts)'
-    foreach ($domain in @(
-        'cdn-qc.content.steamchina.com',
-        'cdn-ws.content.steamchina.com',
-        'st.dl.eccdnx.com',
-        'xz.pphimalayanrt.com',
-        'dl.steam.clngaa.com'
-    )) {
-        # 使用公共 DNS 223.5.5.5 仅做 A 记录查询，用于绕过本地 hosts 查看真实 CDN IP
-        $dns = Resolve-DnsName -Name $domain -Server '223.5.5.5' -Type A -ErrorAction SilentlyContinue |
-               Where-Object { $_.QueryType -eq 'A' } | Select-Object -First 1
-        if (-not $dns) { Write-Warn ("{0,-32} DNS 解析失败" -f $domain); continue }
-        $p = Test-TcpPortLatency -IP $dns.IPAddress -Port 80
-        if ($p.Reachable) {
-            Write-Ok ("{0,-32} -> {1,-16} TCP:80 延迟 {2} ms" -f $domain, $dns.IPAddress, $p.LatencyMs)
+function Resolve-RealCdnIp([string]$Domain) {
+    # 使用公共 DNS 223.5.5.5 仅做 A 记录查询，绕过本机 hosts 获取真实 CDN IP
+    $dns = Resolve-DnsName -Name $Domain -Server '223.5.5.5' -Type A -ErrorAction SilentlyContinue |
+           Where-Object { $_.QueryType -eq 'A' } | Select-Object -First 1
+    if ($dns) { return $dns.IPAddress }
+    $sysDns = Resolve-DnsName -Name $Domain -Type A -ErrorAction SilentlyContinue |
+              Where-Object { $_.QueryType -eq 'A' -and $_.IPAddress -notmatch '^(127\.|0\.0\.0\.0)' } | Select-Object -First 1
+    if ($sysDns) { return $sysDns.IPAddress }
+    return $null
+}
+
+function Select-FastestSteamCellID {
+    Write-Section '自动测速匹配最快 Steam 下载节点 (每节点 3 次 TCP 握手取均值)'
+    $results = @()
+    foreach ($c in $CellIdCandidates) {
+        $ip = Resolve-RealCdnIp $c.Host
+        if (-not $ip) {
+            Write-Warn ("{0,-36} DNS 解析失败" -f $c.Name)
+            continue
+        }
+        $samples = @()
+        for ($i = 0; $i -lt 3; $i++) {
+            $p = Test-TcpPortLatency -IP $ip -Port $c.Port -TimeoutMs 1200
+            if ($p.Reachable) { $samples += $p.LatencyMs }
+        }
+        if ($samples.Count -gt 0) {
+            $avg = [math]::Round(($samples | Measure-Object -Average).Average, 1)
+            Write-Ok ("{0,-36} -> {1,-16} 平均延迟 {2,5} ms (CellID {3})" -f $c.Name, $ip, $avg, $c.CellID)
+            $results += [PSCustomObject]@{
+                CellID   = $c.CellID
+                Name     = $c.Name
+                IP       = $ip
+                AvgMs    = $avg
+                Domestic = $c.Domestic
+            }
         } else {
-            Write-Warn ("{0,-32} -> {1,-16} TCP:80 不可达" -f $domain, $dns.IPAddress)
+            Write-Warn ("{0,-36} -> {1,-16} 不可达 (CellID {2})" -f $c.Name, $ip, $c.CellID)
         }
     }
+
+    if ($results.Count -eq 0) {
+        Write-Warn '所有候选节点测速均未响应，将回退为 Steam 自动选择 (CellID 0)'
+        return 0
+    }
+    $best = $results | Sort-Object -Property AvgMs | Select-Object -First 1
+    Write-Host ('-' * 68) -ForegroundColor DarkGray
+    Write-Ok ("自动匹配最快节点: {0} -> CellID {1} ({2} ms)" -f $best.Name, $best.CellID, $best.AvgMs)
+    return $best.CellID
+}
+
+function Test-SteamCdnHealth {
+    [void](Select-FastestSteamCellID)
 }
 
 # ============================================================
@@ -213,7 +259,7 @@ function Invoke-Diagnose([string]$SteamDir) {
                 Write-Ok 'Steam 客户端未设置 DownloadThrottleKbps 限速'
             }
             if ($raw -match '"CellIDServerOverride"\s+"([^"]+)"') {
-                if ($Matches[1] -in @('47', '48', '137', '138', '0')) { Write-Ok "当前 CellIDServerOverride = $($Matches[1])" }
+                if ($Matches[1] -in @('47', '48', '137', '138', '165', '208', '0')) { Write-Ok "当前 CellIDServerOverride = $($Matches[1])" }
                 else { Write-Warn "当前 CellIDServerOverride = $($Matches[1]) (非国内直连区域，如 32=日本东京)" }
             } elseif ($raw -match '"CurrentCellID"\s+"([^"]+)"') {
                 Write-Info "当前 CurrentCellID = $($Matches[1])"
@@ -366,8 +412,11 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
         Write-Ok 'ProxyOverride 已包含全部 Steam 下载 CDN 绕过项'
     }
 
-    # 步骤 3: 安全退出 Steam 并优化 config.vdf
-    Write-Section '步骤 3/5: 优化 Steam config.vdf (清限速 + 切换高速下载区)'
+    # 步骤 3: 自动测速匹配最快节点并优化 config.vdf
+    if ($TargetCellID -lt 0) {
+        $TargetCellID = Select-FastestSteamCellID
+    }
+    Write-Section '步骤 3/5: 优化 Steam config.vdf (清限速 + 写入最快下载节点)'
     $wasRunning = $false
     if ($SteamDir) {
         $wasRunning = Stop-SteamGracefully $SteamDir
@@ -441,16 +490,15 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
     $initFile = Join-Path $BackupRoot 'initial.txt'
     if (-not (Test-Path $initFile)) { Write-Utf8NoBom $initFile $backupDir }
 
-    # 步骤 5: 延迟验证与重启 Steam
-    Write-Section '步骤 5/5: 生效验证与重启 Steam'
-    Test-SteamCdnHealth
+    # 步骤 5: 重启 Steam
+    Write-Section '步骤 5/5: 重启 Steam 使优化生效'
     if ($SteamDir -and (-not $NoRestartSteam)) {
         $exe = Join-Path $SteamDir 'steam.exe'
-        if (Test-Path $exe) { Start-Process -FilePath $exe; Write-Ok 'Steam 已重新启动。' }
+        if (Test-Path $exe) { Start-Process -FilePath $exe; Write-Ok 'Steam 已重新启动，可直接开始下载测试满速。' }
     } elseif ($wasRunning) {
         Write-Info '已指定 -NoRestartSteam，请手动启动 Steam。'
     }
-    Write-Info '如需还原修改前状态，请运行菜单 [7] 或 -Mode Rollback。'
+    Write-Info '如需还原修改前状态，请运行菜单 [4] 或 -Mode Rollback。'
 }
 
 # ============================================================
@@ -580,7 +628,7 @@ function Show-SpeedBottleneckGuide {
     @(
         '1. [可自动修复] hosts 残留失效 Steam CDN 劫持记录 (旧加速器/改流工具留下的 127.0.0.x 黑洞，导致 0 B/s)',
         '2. [可自动修复] VPN/系统代理接管了 Steam 下载流量 (常精准锁 2.5 MB/s；若开 TUN 模式需切回系统代理或直连分流)',
-        '3. [可自动修复] Steam 下载区域锁定在海外慢速节点 (如东京/欧美，切换 47上海/48北京/138华南 即可直连提速)',
+        '3. [可自动修复] Steam 下载区域锁定在海外慢速节点 (如东京/欧美，本工具会自动测速并切换至最快节点)',
         '4. [可自动修复] Steam 客户端内误开下载限速 (DownloadThrottleKbps / 流式传输限速)',
         '5. [可自动修复] Windows TCP 自动调谐被禁用 / RSS / RSC / Psched / NetQosPolicy 限速',
         '6. [诊断自动提醒] 第三方网卡限流服务 (Killer / cFosSpeed / GameFirst / SmartByte)，需在对应面板关闭',
@@ -598,25 +646,19 @@ function Invoke-InteractiveMenu([string]$SteamDir) {
         Write-Host "  当前权限: $perm" -ForegroundColor Gray
         Write-Host '====================================================================' -ForegroundColor DarkCyan
         Write-Host ''
-        Write-Host '  [1] 一键解除限速并恢复满带宽 (推荐: 清理失效hosts + CDN绕过代理 + 上海节点47)' -ForegroundColor Green
-        Write-Host '  [2] 一键解除限速 (切换北京节点 48)' -ForegroundColor White
-        Write-Host '  [3] 一键解除限速 (切换华南节点 138)' -ForegroundColor White
-        Write-Host '  [4] 一键解除限速 (仅清理限速, 下载区域设为自动 0)' -ForegroundColor White
-        Write-Host '  [5] 仅运行全链路诊断 (只读, 不做任何修改)' -ForegroundColor Cyan
-        Write-Host '  [6] 启动代理绕过守护 (防止 VPN 重连后覆写 Steam CDN 绕过规则)' -ForegroundColor Yellow
-        Write-Host '  [7] 一键无损回滚恢复到最初状态' -ForegroundColor Magenta
-        Write-Host '  [8] 查看影响 Steam 下载速度的常见原因说明' -ForegroundColor White
+        Write-Host '  [1] 一键解除限速并自动匹配最快节点 (推荐)' -ForegroundColor Green
+        Write-Host '  [2] 仅运行全链路诊断 (只读, 不做任何修改)' -ForegroundColor Cyan
+        Write-Host '  [3] 启动代理绕过守护 (防止 VPN 重连后覆写 Steam CDN 绕过规则)' -ForegroundColor Yellow
+        Write-Host '  [4] 一键无损回滚恢复到最初状态' -ForegroundColor Magenta
+        Write-Host '  [5] 查看影响 Steam 下载速度的常见原因说明' -ForegroundColor White
         Write-Host '  [0] 退出' -ForegroundColor Gray
         Write-Host ''
-        switch ((Read-Host '请输入选项编号 [0-8]').Trim()) {
-            '1' { Invoke-Unlock $SteamDir 47;  Read-Host "`n按回车返回主菜单" | Out-Null }
-            '2' { Invoke-Unlock $SteamDir 48;  Read-Host "`n按回车返回主菜单" | Out-Null }
-            '3' { Invoke-Unlock $SteamDir 138; Read-Host "`n按回车返回主菜单" | Out-Null }
-            '4' { Invoke-Unlock $SteamDir 0;   Read-Host "`n按回车返回主菜单" | Out-Null }
-            '5' { Invoke-Diagnose $SteamDir;   Read-Host "`n按回车返回主菜单" | Out-Null }
-            '6' { Invoke-WatchProxy;           Read-Host "`n按回车返回主菜单" | Out-Null }
-            '7' { Invoke-Rollback;             Read-Host "`n按回车返回主菜单" | Out-Null }
-            '8' { Show-SpeedBottleneckGuide;   Read-Host "`n按回车返回主菜单" | Out-Null }
+        switch ((Read-Host '请输入选项编号 [0-5]').Trim()) {
+            '1' { Invoke-Unlock $SteamDir -1; Read-Host "`n按回车返回主菜单" | Out-Null }
+            '2' { Invoke-Diagnose $SteamDir;  Read-Host "`n按回车返回主菜单" | Out-Null }
+            '3' { Invoke-WatchProxy;          Read-Host "`n按回车返回主菜单" | Out-Null }
+            '4' { Invoke-Rollback;            Read-Host "`n按回车返回主菜单" | Out-Null }
+            '5' { Show-SpeedBottleneckGuide;  Read-Host "`n按回车返回主菜单" | Out-Null }
             '0' { return }
             default { Write-Warn '无效选项，请重新输入。'; Start-Sleep -Seconds 1 }
         }
