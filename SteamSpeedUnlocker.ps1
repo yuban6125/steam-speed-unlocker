@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Steam Speed Unlocker v2.2 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
+    Steam Speed Unlocker v2.3 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
 .DESCRIPTION
     常见影响 Steam 下载速度的原因：
       1. hosts 残留旧加速器/改流工具写下的失效 Steam CDN 回环劫持 (如 127.0.0.249 黑洞)。
@@ -28,7 +28,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '2.2'
+$ScriptVersion = '2.3'
 $ScriptRoot    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $BackupRoot    = Join-Path $ScriptRoot 'backups'
 $HostsFile     = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
@@ -36,16 +36,20 @@ $InetRegKey    = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Setti
 $PschedRegKey  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Psched'
 $script:PublicDnsAvailable = $null
 
-# 仅绕过 Steam 专属游戏内容分发 CDN，保留 store.steampowered.com 与 steamcommunity.com 继续走代理
+# 仅绕过 Steam 专属游戏内容分发 CDN（含国内 CDN 下载分片时的 HTTP 302 落地域名），保留 store.steampowered.com 与 steamcommunity.com 继续走代理
 $SteamCdnBypassList = @(
     '*.steamcontent.com',
     '*.content.steamchina.com',
     '*.cs.steampowered.com',
-    'dl.steam.clngaa.com',
-    'st.dl.eccdnx.com',
-    'st.dl.bscstorage.net',
-    'xz.pphimalayanrt.com',
-    'steampipe.steamcontent.tnkjmec.com',
+    '*.steam.clngaa.com',
+    '*.eccdnx.com',
+    '*.bscstorage.net',
+    '*.pphimalayanrt.com',
+    '*.tnkjmec.com',
+    '*.val.smogfly.com',
+    '*.hzywinf.com',
+    '*.xiaokuai.com',
+    '*.pinyuncloud.com',
     'cdn.mileweb.cs.steampowered.com.8686c.com',
     'steampipe.akamaized.net',
     'steampipe-kr.akamaized.net',
@@ -57,7 +61,7 @@ $SteamCdnBypassList = @(
     'steam.ru.qtlglb.com'
 )
 
-$SteamCdnHostsDomainPattern = '(?i)(^|\.)(steamcontent\.com|content\.steamchina\.com|cs\.steampowered\.com|dl\.steam\.clngaa\.com|st\.dl\.eccdnx\.com|st\.dl\.bscstorage\.net|xz\.pphimalayanrt\.com|tnkjmec\.com|steampipe[^.\s]*\.akamaized\.net|f3b7q2p3\.ssl\.hwcdn\.net|steam-dns\.top\.comcast\.net|steam\.[^.\s]+\.qtlglb\.com|steam\.cdn\.(on\.net|orcon\.net\.nz|slingshot\.co\.nz|webra\.ru))$'
+$SteamCdnHostsDomainPattern = '(?i)(^|\.)(steamcontent\.com|content\.steamchina\.com|cs\.steampowered\.com|steam\.clngaa\.com|eccdnx\.com|bscstorage\.net|pphimalayanrt\.com|tnkjmec\.com|val\.smogfly\.com|hzywinf\.com|xiaokuai\.com|pinyuncloud\.com|steampipe[^.\s]*\.akamaized\.net|f3b7q2p3\.ssl\.hwcdn\.net|steam-dns\.top\.comcast\.net|steam\.[^.\s]+\.qtlglb\.com|steam\.cdn\.(on\.net|orcon\.net\.nz|slingshot\.co\.nz|webra\.ru))$'
 $SteamCdnHostsMarkerPattern = '(?i)#SteamCDN_Redir'
 
 $CellIdCandidates = @(
@@ -274,7 +278,48 @@ function Notify-WinInetProxyChanged {
     [void][SteamUnlocker.WinInet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
 }
 
-function Get-MergedProxyOverride([string]$Current) {
+function Test-HostMatchesProxyPattern([string]$HostName, [string]$Pattern) {
+    if ([string]::IsNullOrWhiteSpace($HostName) -or [string]::IsNullOrWhiteSpace($Pattern)) { return $false }
+    if ($Pattern -ieq '<local>') { return ($HostName -notmatch '\.') }
+    $rx = '^' + [regex]::Escape($Pattern.Trim()).Replace('\*', '.*') + '$'
+    return ($HostName.Trim() -imatch $rx)
+}
+
+function Get-SteamLogRedirectHosts([string]$SteamDir) {
+    $found = New-Object System.Collections.Generic.List[string]
+    if (-not $SteamDir) { return @() }
+    $seen = @{}
+    foreach ($name in @('content_log.txt', 'content_log.previous.txt')) {
+        $lp = Join-Path $SteamDir ("logs\$name")
+        if (-not [System.IO.File]::Exists($lp)) { continue }
+        try {
+            $rx = [regex]"allowing redirects to 'https?://([a-zA-Z0-9.-]+)(?::\d+)?/"
+            $fs = New-Object System.IO.FileStream($lp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+            try {
+                while ($null -ne ($line = $sr.ReadLine())) {
+                    if ($line.IndexOf('allowing redirects to', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+                    $m = $rx.Match($line)
+                    if (-not $m.Success) { continue }
+                    $h = $m.Groups[1].Value.Trim().ToLowerInvariant()
+                    if (-not $h -or $h -notmatch '\.' -or $h -match '^\d+\.\d+\.\d+\.\d+$') { continue }
+                    # 严格保护商店、社区与账号接口不被绕过，避免影响访问商店/登录
+                    if ($h -match '(^|\.)steamcommunity\.com$' -or ($h -match '(^|\.)steampowered\.com$' -and $h -notmatch '(^|\.)cs\.steampowered\.com$')) { continue }
+                    if (-not $seen.ContainsKey($h)) {
+                        $seen[$h] = $true
+                        [void]$found.Add($h)
+                    }
+                }
+            } finally {
+                $sr.Dispose()
+                $fs.Dispose()
+            }
+        } catch {}
+    }
+    return @($found)
+}
+
+function Get-MergedProxyOverride([string]$Current, [string[]]$ExtraDomains = @()) {
     $list = New-Object System.Collections.Generic.List[string]
     $seen = @{}
     $hasLocal = $false
@@ -293,7 +338,22 @@ function Get-MergedProxyOverride([string]$Current) {
     foreach ($d in $SteamCdnBypassList) {
         if (-not $seen.ContainsKey($d.ToLowerInvariant())) {
             [void]$list.Add($d)
+            $seen[$d.ToLowerInvariant()] = $true
             $added += $d
+        }
+    }
+    # 追加从本机 Steam 日志动态发现、且尚未被静态/现有通配符覆盖的 302 分片落地域名
+    foreach ($extra in @($ExtraDomains)) {
+        if ([string]::IsNullOrWhiteSpace($extra)) { continue }
+        $eh = $extra.Trim().ToLowerInvariant()
+        $covered = $false
+        foreach ($existing in $list) {
+            if (Test-HostMatchesProxyPattern -HostName $eh -Pattern $existing) { $covered = $true; break }
+        }
+        if (-not $covered -and (-not $seen.ContainsKey($eh))) {
+            [void]$list.Add($eh)
+            $seen[$eh] = $true
+            $added += $eh
         }
     }
     # 按微软 WinINet 规范保持 <local> 始终位于末尾，不影响局域网/内网直连
@@ -524,13 +584,33 @@ function Invoke-Diagnose([string]$SteamDir) {
     Write-Section '3. 系统代理与绕过规则诊断'
     $inet = Get-ItemProperty -LiteralPath $InetRegKey -ErrorAction SilentlyContinue
     if ($inet.ProxyEnable -eq 1) {
-        $chk = Get-MergedProxyOverride $inet.ProxyOverride
+        $redirHosts = Get-SteamLogRedirectHosts $SteamDir
+        if ($redirHosts.Count -gt 0) {
+            Write-Info ("从 Steam 日志发现 {0} 个 302 分片落地域名: {1}" -f $redirHosts.Count, ($redirHosts -join ', '))
+        }
+        $chk = Get-MergedProxyOverride $inet.ProxyOverride $redirHosts
         if ($chk.Added.Count -gt 0) {
-            Write-Err "系统代理已开启 ($($inet.ProxyServer))，且 ProxyOverride 缺少 $($chk.Added.Count) 个 Steam 下载 CDN 绕过项"
+            Write-Err "系统代理已开启 ($($inet.ProxyServer))，且 ProxyOverride 缺少 $($chk.Added.Count) 个 Steam 下载 CDN / 302 分片绕过项"
             $errCount++
         } else {
-            Write-Pass "系统代理 ($($inet.ProxyServer)) 已完整配置全部 Steam 下载 CDN 绕过规则"
+            Write-Pass "系统代理 ($($inet.ProxyServer)) 已完整配置全部 Steam 下载 CDN 与 302 分片绕过规则"
         }
+        # 使用 Windows 系统代理接口对核心 CDN 与日志 302 落地域名做真实绕过校验，防止漏网流量掉入限速代理
+        try {
+            $sysProxy = [System.Net.WebRequest]::GetSystemWebProxy()
+            $probeHosts = @('st.dl.eccdnx.com', 'dl.steam.clngaa.com', 'dl1.steam.clngaa.com', 'gstore.val.smogfly.com', 'xz.pphimalayanrt.com') + $redirHosts | Select-Object -Unique
+            $leaked = @()
+            foreach ($ph in $probeHosts) {
+                $uri = [uri]("http://$ph/")
+                if (-not $sysProxy.IsBypassed($uri)) { $leaked += $ph }
+            }
+            if ($leaked.Count -gt 0) {
+                Write-Err ("Windows 系统代理仍会拦截以下 Steam 分片域名 ({0} 个): {1}" -f $leaked.Count, ($leaked -join ', '))
+                $errCount++
+            } else {
+                Write-Pass 'Windows 系统代理实测已全部放行核心 CDN 及 302 分片落地域名'
+            }
+        } catch {}
         if ($chk.ExceedsWinInet) {
             Write-Warn "ProxyOverride 拼接后长度超过 2000 字符 ($($chk.Merged.Length))，可能触发 WinINet 截断，建议清理代理软件中冗余的绕过域名"
             $warnCount++
@@ -717,10 +797,11 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
         Invoke-FlushDns
         Write-Ok '已刷新 DNS 缓存'
 
-        # 步骤 2: 仅当系统代理已开启时配置 ProxyOverride 绕过 Steam 专属下载 CDN
-        Write-Section '步骤 2/5: 检查系统代理并绕过 Steam 专属下载 CDN'
+        # 步骤 2: 仅当系统代理已开启时配置 ProxyOverride 绕过 Steam 专属下载 CDN 与 302 分片落地域名
+        Write-Section '步骤 2/5: 检查系统代理并绕过 Steam 专属下载 CDN (含 302 分片域)'
         if ($inetInit.ProxyEnable -eq 1) {
-            $merge = Get-MergedProxyOverride $inetInit.ProxyOverride
+            $redirHosts = Get-SteamLogRedirectHosts $SteamDir
+            $merge = Get-MergedProxyOverride $inetInit.ProxyOverride $redirHosts
             if ($merge.Added.Count -gt 0) {
                 if ($merge.ExceedsWinInet) {
                     Write-Warn "合并后的 ProxyOverride 长度达 $($merge.Merged.Length) 字符（超过 2000 字符），WinINet 可能截断末尾规则，建议精简原代理绕过列表。"
@@ -730,9 +811,9 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
                 Set-ItemProperty -LiteralPath $InetRegKey -Name 'ProxyOverride' -Value $merge.Merged
                 Notify-WinInetProxyChanged
                 $manifest.ProxyOverrideModified = $true
-                Write-Ok "已追加 $($merge.Added.Count) 个 Steam 专属下载 CDN 绕过规则 (商店与社区仍走代理)"
+                Write-Ok "已追加 $($merge.Added.Count) 个 Steam 下载 CDN / 302 分片绕过规则 (商店与社区仍走代理)"
             } else {
-                Write-Ok 'ProxyOverride 已包含全部 Steam 下载 CDN 绕过项'
+                Write-Ok 'ProxyOverride 已包含全部 Steam 下载 CDN 与 302 分片绕过项'
             }
         } else {
             Write-Ok '系统代理未开启 (纯直连模式)，无需改动 ProxyOverride'
@@ -968,7 +1049,7 @@ function Ensure-ProxyInitialBackup($InetProps) {
     Write-Info "已自动创建初始代理备份 ($ts)，随时可按 [4] 无损还原。"
 }
 
-function Invoke-WatchProxy {
+function Invoke-WatchProxy([string]$SteamDir = '') {
     Write-Section "ProxyOverride 防覆盖守护模式 (每 ${WatchIntervalSec} 秒巡检)"
     Write-Info '作用：如果你同时开着梯子/VPN，且每次开关或切换节点后 Steam 下载又变慢，开启本项可自动补回 Steam 下载绕过规则。'
     Write-Warn '提示：开启后窗口会保持运行，按 Q 键或 Ctrl+C 可随时停止；如不清楚此项内容，请勿执行。'
@@ -987,7 +1068,8 @@ function Invoke-WatchProxy {
         try {
             $inet = Get-ItemProperty -LiteralPath $InetRegKey -ErrorAction SilentlyContinue
             if ($inet.ProxyEnable -eq 1) {
-                $res = Get-MergedProxyOverride $inet.ProxyOverride
+                $redirHosts = Get-SteamLogRedirectHosts $SteamDir
+                $res = Get-MergedProxyOverride $inet.ProxyOverride $redirHosts
                 if ($res.Added.Count -gt 0) {
                     $now = Get-Date
                     # 防抢写熔断：清理 60 秒前的计数，若 60 秒内连续冲突 >= 5 次则自动停机避免干扰其他软件
@@ -1232,7 +1314,7 @@ function Invoke-InteractiveMenu([string]$SteamDir) {
             switch ($choice) {
                 '1' { Invoke-Unlock $SteamDir -1; [void](Read-SafeInput "`n按回车返回主菜单") }
                 '2' { Invoke-Diagnose $SteamDir;  [void](Read-SafeInput "`n按回车返回主菜单") }
-                '3' { Invoke-WatchProxy;          [void](Read-SafeInput "`n按回车返回主菜单") }
+                '3' { Invoke-WatchProxy $SteamDir; [void](Read-SafeInput "`n按回车返回主菜单") }
                 '4' { Invoke-Rollback;            [void](Read-SafeInput "`n按回车返回主菜单") }
                 '0' { return }
                 default { Write-Warn '无效选项，请重新输入。'; Start-Sleep -Seconds 1 }
@@ -1258,6 +1340,6 @@ switch ($Mode) {
     'Menu'       { Invoke-InteractiveMenu $resolvedSteam }
     'Diagnose'   { Invoke-Diagnose $resolvedSteam }
     'Unlock'     { Invoke-Unlock $resolvedSteam $CellID }
-    'WatchProxy' { Invoke-WatchProxy }
+    'WatchProxy' { Invoke-WatchProxy $resolvedSteam }
     'Rollback'   { Invoke-Rollback }
 }
