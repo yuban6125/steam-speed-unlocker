@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Steam Speed Unlocker v2.3 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
+    Steam Speed Unlocker v2.4 - Steam 下载限速诊断、解除与一键无损回滚工具 (PowerShell 5.1+)
 .DESCRIPTION
     常见影响 Steam 下载速度的原因：
       1. hosts 残留旧加速器/改流工具写下的失效 Steam CDN 回环劫持 (如 127.0.0.249 黑洞)。
@@ -28,13 +28,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '2.3'
+$ScriptVersion = '2.4'
 $ScriptRoot    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $BackupRoot    = Join-Path $ScriptRoot 'backups'
 $HostsFile     = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $InetRegKey    = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 $PschedRegKey  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Psched'
 $script:PublicDnsAvailable = $null
+$script:SteamLogRedirectCache = @{}
 
 # 仅绕过 Steam 专属游戏内容分发 CDN（含国内 CDN 下载分片时的 HTTP 302 落地域名），保留 store.steampowered.com 与 steamcommunity.com 继续走代理
 $SteamCdnBypassList = @(
@@ -50,6 +51,7 @@ $SteamCdnBypassList = @(
     '*.hzywinf.com',
     '*.xiaokuai.com',
     '*.pinyuncloud.com',
+    '*.sycontroller.com',
     'cdn.mileweb.cs.steampowered.com.8686c.com',
     'steampipe.akamaized.net',
     'steampipe-kr.akamaized.net',
@@ -61,7 +63,7 @@ $SteamCdnBypassList = @(
     'steam.ru.qtlglb.com'
 )
 
-$SteamCdnHostsDomainPattern = '(?i)(^|\.)(steamcontent\.com|content\.steamchina\.com|cs\.steampowered\.com|steam\.clngaa\.com|eccdnx\.com|bscstorage\.net|pphimalayanrt\.com|tnkjmec\.com|val\.smogfly\.com|hzywinf\.com|xiaokuai\.com|pinyuncloud\.com|steampipe[^.\s]*\.akamaized\.net|f3b7q2p3\.ssl\.hwcdn\.net|steam-dns\.top\.comcast\.net|steam\.[^.\s]+\.qtlglb\.com|steam\.cdn\.(on\.net|orcon\.net\.nz|slingshot\.co\.nz|webra\.ru))$'
+$SteamCdnHostsDomainPattern = '(?i)(^|\.)(steamcontent\.com|content\.steamchina\.com|cs\.steampowered\.com|steam\.clngaa\.com|eccdnx\.com|bscstorage\.net|pphimalayanrt\.com|tnkjmec\.com|val\.smogfly\.com|hzywinf\.com|xiaokuai\.com|pinyuncloud\.com|sycontroller\.com|cdn\.mileweb\.cs\.steampowered\.com\.8686c\.com|steampipe[^.\s]*\.akamaized\.net|f3b7q2p3\.ssl\.hwcdn\.net|steam-dns\.top\.comcast\.net|steam\.[^.\s]+\.qtlglb\.com|steam\.cdn\.(on\.net|orcon\.net\.nz|slingshot\.co\.nz|webra\.ru))$'
 $SteamCdnHostsMarkerPattern = '(?i)#SteamCDN_Redir'
 
 $CellIdCandidates = @(
@@ -176,12 +178,21 @@ function Invoke-FlushDns {
 }
 
 function Invoke-NetshTcpGlobal([string]$SettingArg, [string]$SuccessMsg) {
-    $out = (& netsh int tcp set global $SettingArg 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $out = ''
+    $code = 1
+    try {
+        $out = (& netsh int tcp set global $SettingArg 2>&1 | Out-String).Trim()
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -eq 0) {
         if ($SuccessMsg) { Write-Ok $SuccessMsg }
         return $true
     }
-    Write-Warn ("执行 netsh int tcp set global {0} 失败 (退出码 {1}): {2}" -f $SettingArg, $LASTEXITCODE, $out)
+    Write-Warn ("执行 netsh int tcp set global {0} 失败 (退出码 {1}): {2}" -f $SettingArg, $code, $out)
     return $false
 }
 
@@ -285,38 +296,120 @@ function Test-HostMatchesProxyPattern([string]$HostName, [string]$Pattern) {
     return ($HostName.Trim() -imatch $rx)
 }
 
-function Get-SteamLogRedirectHosts([string]$SteamDir) {
-    $found = New-Object System.Collections.Generic.List[string]
-    if (-not $SteamDir) { return @() }
-    $seen = @{}
+function Get-SteamLogRedirectInfo([string]$SteamDir) {
+    $domains = New-Object System.Collections.Generic.List[string]
+    $rawIps  = New-Object System.Collections.Generic.List[string]
+    if (-not $SteamDir) { return [PSCustomObject]@{ Domains = @(); RawIps = @() } }
+    $seenDom = @{}
+    $seenIp  = @{}
+    $rx = [regex]"allowing redirects to 'https?://([a-zA-Z0-9.-]+)(?::\d+)?/"
     foreach ($name in @('content_log.txt', 'content_log.previous.txt')) {
         $lp = Join-Path $SteamDir ("logs\$name")
         if (-not [System.IO.File]::Exists($lp)) { continue }
+        $fileDomains = $null
+        $fileIps     = $null
         try {
-            $rx = [regex]"allowing redirects to 'https?://([a-zA-Z0-9.-]+)(?::\d+)?/"
-            $fs = New-Object System.IO.FileStream($lp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
-            try {
-                while ($null -ne ($line = $sr.ReadLine())) {
-                    if ($line.IndexOf('allowing redirects to', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-                    $m = $rx.Match($line)
-                    if (-not $m.Success) { continue }
-                    $h = $m.Groups[1].Value.Trim().ToLowerInvariant()
-                    if (-not $h -or $h -notmatch '\.' -or $h -match '^\d+\.\d+\.\d+\.\d+$') { continue }
-                    # 严格保护商店、社区与账号接口不被绕过，避免影响访问商店/登录
-                    if ($h -match '(^|\.)steamcommunity\.com$' -or ($h -match '(^|\.)steampowered\.com$' -and $h -notmatch '(^|\.)cs\.steampowered\.com$')) { continue }
-                    if (-not $seen.ContainsKey($h)) {
-                        $seen[$h] = $true
-                        [void]$found.Add($h)
+            $fi  = New-Object System.IO.FileInfo($lp)
+            $sig = "$($fi.LastWriteTimeUtc.Ticks):$($fi.Length)"
+            if ($script:SteamLogRedirectCache.ContainsKey($lp) -and $script:SteamLogRedirectCache[$lp].Sig -eq $sig) {
+                $fileDomains = $script:SteamLogRedirectCache[$lp].Domains
+                $fileIps     = $script:SteamLogRedirectCache[$lp].RawIps
+            } else {
+                $fd = New-Object System.Collections.Generic.List[string]
+                $fiList = New-Object System.Collections.Generic.List[string]
+                $fSeenDom = @{}
+                $fSeenIp  = @{}
+                $fs = New-Object System.IO.FileStream($lp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+                try {
+                    while ($null -ne ($line = $sr.ReadLine())) {
+                        if ($line.IndexOf('allowing redirects to', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+                        $m = $rx.Match($line)
+                        if (-not $m.Success) { continue }
+                        $h = $m.Groups[1].Value.Trim().ToLowerInvariant()
+                        if (-not $h -or $h -notmatch '\.') { continue }
+                        if ($h -match '^\d+\.\d+\.\d+\.\d+$') {
+                            if (-not $fSeenIp.ContainsKey($h)) {
+                                $fSeenIp[$h] = $true
+                                [void]$fiList.Add($h)
+                            }
+                            continue
+                        }
+                        # 严格保护商店、社区与账号接口不被绕过，避免影响访问商店/登录
+                        if ($h -match '(^|\.)steamcommunity\.com$' -or ($h -match '(^|\.)steampowered\.com$' -and $h -notmatch '(^|\.)cs\.steampowered\.com$')) { continue }
+                        if (-not $fSeenDom.ContainsKey($h)) {
+                            $fSeenDom[$h] = $true
+                            [void]$fd.Add($h)
+                        }
                     }
+                } finally {
+                    $sr.Dispose()
+                    $fs.Dispose()
                 }
-            } finally {
-                $sr.Dispose()
-                $fs.Dispose()
+                $fileDomains = @($fd)
+                $fileIps     = @($fiList)
+                $script:SteamLogRedirectCache[$lp] = @{ Sig = $sig; Domains = $fileDomains; RawIps = $fileIps }
+            }
+            foreach ($d in @($fileDomains)) {
+                if (-not $seenDom.ContainsKey($d)) { $seenDom[$d] = $true; [void]$domains.Add($d) }
+            }
+            foreach ($ip in @($fileIps)) {
+                if (-not $seenIp.ContainsKey($ip)) { $seenIp[$ip] = $true; [void]$rawIps.Add($ip) }
             }
         } catch {}
     }
-    return @($found)
+    return [PSCustomObject]@{ Domains = @($domains); RawIps = @($rawIps) }
+}
+
+function Get-SteamLogRedirectHosts([string]$SteamDir) {
+    return @((Get-SteamLogRedirectInfo $SteamDir).Domains)
+}
+
+function Test-SystemProxySteamBypass([string[]]$ProbeHosts) {
+    $leaked = New-Object System.Collections.Generic.List[string]
+    try {
+        $sysProxy = [System.Net.WebRequest]::GetSystemWebProxy()
+        foreach ($ph in (@($ProbeHosts) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
+            $isLeaked = $false
+            foreach ($scheme in @('http', 'https')) {
+                try {
+                    $uri = [uri]("${scheme}://${ph}/")
+                    if (-not $sysProxy.IsBypassed($uri)) { $isLeaked = $true; break }
+                } catch {}
+            }
+            if ($isLeaked) { [void]$leaked.Add($ph) }
+        }
+    } catch {}
+    return @($leaked)
+}
+
+function Get-ThrottleNetQosPolicies {
+    $items = New-Object System.Collections.ArrayList
+    $seenNames = @{}
+    # NetQos 本地持久化存储为默认存储 (localhost)，临时/运行时生效存储为 ActiveStore（需管理员权限）
+    foreach ($store in @('localhost', 'ActiveStore')) {
+        try {
+            $policies = if ($store -eq 'localhost') {
+                @(Get-NetQosPolicy -ErrorAction Stop)
+            } else {
+                @(Get-NetQosPolicy -PolicyStore $store -ErrorAction Stop)
+            }
+            foreach ($q in $policies) {
+                if ($null -eq $q -or $null -eq $q.ThrottleRateAction) { continue }
+                $rate = [uint64]$q.ThrottleRateAction
+                if ($rate -le 0) { continue }
+                $key = [string]$q.Name
+                if ($seenNames.ContainsKey($key)) { continue }
+                $seenNames[$key] = $true
+                [void]$items.Add([PSCustomObject]@{
+                    Policy  = $q
+                    Store   = $store
+                    RateBps = $rate
+                })
+            }
+        } catch {}
+    }
+    return @($items.ToArray())
 }
 
 function Get-MergedProxyOverride([string]$Current, [string[]]$ExtraDomains = @()) {
@@ -414,13 +507,28 @@ function Test-TcpPortLatency([string]$IP, [int]$Port = 80, [int]$TimeoutMs = 150
 }
 
 function Resolve-RealCdnIp([string]$Domain) {
-    $nonPublicPattern = '^(127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[0-1])\.)'
-    # 优先使用公共 DNS 223.5.5.5 仅做 A 记录查询，绕过本机 hosts 获取真实公网 CDN IP；
-    # 若外网 53 端口被防火墙屏蔽，首次失败后自动熔断改走系统 DNS，避免 6 节点串行卡顿
+    # 排除回环、私网、链路本地、Clash/Mihomo TUN Fake-IP (198.18.0.0/15) 与 CGNAT (100.64.0.0/10)
+    $nonPublicPattern = '^(127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[0-1])\.|198\.1[89]\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)'
+    $fakeIpPattern    = '^198\.1[89]\.'
+    # 1) 优先用系统运营商 DNS + -NoHostsFile -DnsOnly（绕过 hosts 劫持同时命中本地运营商最近边缘节点）
+    try {
+        $sysA = @(Resolve-DnsName -Name $Domain -Type A -NoHostsFile -DnsOnly -QuickTimeout -ErrorAction Stop |
+                  Where-Object { $_.QueryType -eq 'A' -and $_.IPAddress })
+        foreach ($rec in $sysA) {
+            if ($rec.IPAddress -match $fakeIpPattern) { $script:FakeIpDetected = $true }
+        }
+        $pubSys = $sysA | Where-Object { $_.IPAddress -notmatch $nonPublicPattern } | Select-Object -First 1
+        if ($pubSys) { return $pubSys.IPAddress }
+    } catch {}
+    # 2) 回退公共 DNS 223.5.5.5；若外网 53 端口被屏蔽则熔断避免 6 节点串行卡顿
     if ($script:PublicDnsAvailable -ne $false) {
         try {
-            $dns = Resolve-DnsName -Name $Domain -Server '223.5.5.5' -Type A -ErrorAction Stop |
-                   Where-Object { $_.QueryType -eq 'A' -and $_.IPAddress -notmatch $nonPublicPattern } | Select-Object -First 1
+            $pubA = @(Resolve-DnsName -Name $Domain -Server '223.5.5.5' -Type A -DnsOnly -QuickTimeout -ErrorAction Stop |
+                      Where-Object { $_.QueryType -eq 'A' -and $_.IPAddress })
+            foreach ($rec in $pubA) {
+                if ($rec.IPAddress -match $fakeIpPattern) { $script:FakeIpDetected = $true }
+            }
+            $dns = $pubA | Where-Object { $_.IPAddress -notmatch $nonPublicPattern } | Select-Object -First 1
             if ($dns) {
                 $script:PublicDnsAvailable = $true
                 return $dns.IPAddress
@@ -429,11 +537,6 @@ function Resolve-RealCdnIp([string]$Domain) {
             if ($null -eq $script:PublicDnsAvailable) { $script:PublicDnsAvailable = $false }
         }
     }
-    try {
-        $sysDns = Resolve-DnsName -Name $Domain -Type A -ErrorAction Stop |
-                  Where-Object { $_.QueryType -eq 'A' -and $_.IPAddress -notmatch $nonPublicPattern } | Select-Object -First 1
-        if ($sysDns) { return $sysDns.IPAddress }
-    } catch {}
     try {
         $ipObj = [System.Net.Dns]::GetHostAddresses($Domain) |
                  Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and $_.IPAddressToString -notmatch $nonPublicPattern } |
@@ -446,11 +549,12 @@ function Resolve-RealCdnIp([string]$Domain) {
 function Select-FastestSteamCellID {
     Write-Section '自动测速匹配最快 Steam 下载节点 (每节点 3 次 TCP 握手取均值)'
     Write-Info '说明：国内候选 CDN 多为就近边缘调度节点，测速结果代表到你本地边缘节点的真实连通延迟。'
+    $script:FakeIpDetected = $false
     $results = @()
     foreach ($c in $CellIdCandidates) {
         $ip = Resolve-RealCdnIp $c.Host
         if (-not $ip) {
-            Write-Warn ("{0,-36} DNS 解析失败" -f $c.Name)
+            Write-Warn ("{0,-36} DNS 解析失败或返回了非公网/Fake-IP" -f $c.Name)
             continue
         }
         $samples = @()
@@ -472,6 +576,9 @@ function Select-FastestSteamCellID {
         }
     }
 
+    if ($script:FakeIpDetected) {
+        Write-Warn '检测到 DNS 返回了 TUN Fake-IP (198.18.0.0/15)，已自动过滤以防测出假 0ms 延迟；建议在代理软件内关闭 TUN 或对 Steam CDN 直连。'
+    }
     if ($results.Count -eq 0) {
         Write-Warn '所有候选节点测速均未响应，将回退为 Steam 自动选择 (CellID 0)'
         return 0
@@ -488,6 +595,7 @@ function Select-FastestSteamCellID {
 function Invoke-Diagnose([string]$SteamDir) {
     $errCount  = 0
     $warnCount = 0
+    $sessionProxyHits = 0
 
     $fastestCellId = Select-FastestSteamCellID
 
@@ -514,14 +622,22 @@ function Invoke-Diagnose([string]$SteamDir) {
             }
             if ($raw -match '"CellIDServerOverride"\s+"(\d+)"') {
                 $curCid = $Matches[1]
-                if ($curCid -in @('47', '48', '137', '138', '165', '208', '0') -or $curCid -eq [string]$fastestCellId) {
+                if ($curCid -eq '0') {
+                    Write-Pass '当前下载区域为自动模式 (CellIDServerOverride = 0)'
+                } elseif ($curCid -in @('47', '48', '137', '138', '165', '208') -or $curCid -eq [string]$fastestCellId) {
                     Write-Pass "当前下载区域已设为高速区 (CellID = $curCid)"
                 } else {
                     Write-Warn "当前下载区域 CellIDServerOverride = $curCid (非最优节点，实测最快为 CellID $fastestCellId)"
                     $warnCount++
                 }
             } elseif ($raw -match '"CurrentCellID"\s+"(\d+)"') {
-                Write-Pass "当前下载区域为自动模式 (CurrentCellID = $($Matches[1]))"
+                $curAutoCid = $Matches[1]
+                if ($curAutoCid -in @('47', '48', '137', '138', '165', '208') -or $curAutoCid -eq [string]$fastestCellId) {
+                    Write-Pass "当前下载区域为自动模式 (CurrentCellID = $curAutoCid)"
+                } else {
+                    Write-Warn "当前下载区域为自动模式，但已落到非最优/海外节点 (CurrentCellID = $curAutoCid，实测最快为 CellID $fastestCellId)"
+                    $warnCount++
+                }
             }
         }
         $logPath = Join-Path $SteamDir 'logs\content_log.txt'
@@ -534,8 +650,9 @@ function Invoke-Diagnose([string]$SteamDir) {
             }
             $sessionLog = if ($lastStartIdx -ge 0) { $tail[$lastStartIdx..($tail.Count - 1)] } else { $tail }
 
-            # 精确互斥区分：本地/局域网代理连接 (外网IP / 127.0.0.1或[::1]或私网代理端口) vs hosts 回环黑洞 (127.x / 0.0.0.0 / [::1])
-            $proxyHits = @($sessionLog | Select-String -Pattern '\((?!127\.|0\.0\.0\.0|\[::1?\])[^/\s\)]+:\d+\s*/\s*(127\.0\.0\.1|\[::1\]|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+):\d+').Count
+            # 精确互斥区分：本地/局域网代理连接 (外网目标IP / 本地或私网代理端口，排除 Steam 局域网本地传输与 Lancache) vs hosts 回环黑洞
+            $proxyHits = @($sessionLog | Select-String -Pattern '\((?!127\.|0\.0\.0\.0|\[::1?\]|192\.168\.|10\.|172\.(?:1[6-9]|2\d|3[0-1])\.|169\.254\.)[^/\s\)]+:\d+\s*/\s*(127\.0\.0\.1|\[::1\]|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+):\d+').Count
+            $sessionProxyHits = $proxyHits
             $deadHits  = @($sessionLog | Select-String -Pattern '\((127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1?\]):(80|443)\s*/\s*(127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1?\]):(80|443)').Count
             if ($proxyHits -gt 0) {
                 Write-Err "本次 Steam 启动后有 $proxyHits 条下载连接被迫经过本地/局域网代理"
@@ -583,47 +700,73 @@ function Invoke-Diagnose([string]$SteamDir) {
 
     Write-Section '3. 系统代理与绕过规则诊断'
     $inet = Get-ItemProperty -LiteralPath $InetRegKey -ErrorAction SilentlyContinue
-    if ($inet.ProxyEnable -eq 1) {
-        $redirHosts = Get-SteamLogRedirectHosts $SteamDir
+    $proxyEnabled = ($null -ne $inet -and $inet.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$inet.ProxyServer))
+    $pacUrl       = if ($null -ne $inet -and $null -ne $inet.PSObject.Properties['AutoConfigURL']) { [string]$inet.AutoConfigURL } else { '' }
+    $hasPac       = -not [string]::IsNullOrWhiteSpace($pacUrl)
+
+    if ($proxyEnabled -or $hasPac) {
+        $redirInfo  = Get-SteamLogRedirectInfo $SteamDir
+        $redirHosts = @($redirInfo.Domains)
+        $redirIps   = @($redirInfo.RawIps)
         if ($redirHosts.Count -gt 0) {
             Write-Info ("从 Steam 日志发现 {0} 个 302 分片落地域名: {1}" -f $redirHosts.Count, ($redirHosts -join ', '))
         }
-        $chk = Get-MergedProxyOverride $inet.ProxyOverride $redirHosts
-        if ($chk.Added.Count -gt 0) {
-            Write-Err "系统代理已开启 ($($inet.ProxyServer))，且 ProxyOverride 缺少 $($chk.Added.Count) 个 Steam 下载 CDN / 302 分片绕过项"
-            $errCount++
-        } else {
-            Write-Pass "系统代理 ($($inet.ProxyServer)) 已完整配置全部 Steam 下载 CDN 与 302 分片绕过规则"
-        }
-        # 使用 Windows 系统代理接口对核心 CDN 与日志 302 落地域名做真实绕过校验，防止漏网流量掉入限速代理
-        try {
-            $sysProxy = [System.Net.WebRequest]::GetSystemWebProxy()
-            $probeHosts = @('st.dl.eccdnx.com', 'dl.steam.clngaa.com', 'dl1.steam.clngaa.com', 'gstore.val.smogfly.com', 'xz.pphimalayanrt.com') + $redirHosts | Select-Object -Unique
-            $leaked = @()
-            foreach ($ph in $probeHosts) {
-                $uri = [uri]("http://$ph/")
-                if (-not $sysProxy.IsBypassed($uri)) { $leaked += $ph }
-            }
-            if ($leaked.Count -gt 0) {
-                Write-Err ("Windows 系统代理仍会拦截以下 Steam 分片域名 ({0} 个): {1}" -f $leaked.Count, ($leaked -join ', '))
-                $errCount++
-            } else {
-                Write-Pass 'Windows 系统代理实测已全部放行核心 CDN 及 302 分片落地域名'
-            }
-        } catch {}
-        if ($chk.ExceedsWinInet) {
-            Write-Warn "ProxyOverride 拼接后长度超过 2000 字符 ($($chk.Merged.Length))，可能触发 WinINet 截断，建议清理代理软件中冗余的绕过域名"
+        $probeHosts = @('st.dl.eccdnx.com', 'dl.steam.clngaa.com', 'dl1.steam.clngaa.com', 'gstore.val.smogfly.com', 'xz.pphimalayanrt.com', 'static-gslb-st.sycontroller.com') + $redirHosts | Select-Object -Unique
+
+        if ($hasPac) {
+            Write-Warn "检测到系统配置了 PAC 自动代理脚本 (AutoConfigURL = $pacUrl)；WinINet 下 PAC 优先于 ProxyOverride"
             $warnCount++
         }
+        if ($proxyEnabled) {
+            $chk = Get-MergedProxyOverride $inet.ProxyOverride $redirHosts
+            if ($chk.Added.Count -gt 0) {
+                Write-Err "系统代理已开启 ($($inet.ProxyServer))，且 ProxyOverride 缺少 $($chk.Added.Count) 个 Steam 下载 CDN / 302 分片绕过项"
+                $errCount++
+            } else {
+                Write-Pass "系统代理 ($($inet.ProxyServer)) 已完整配置全部 Steam 下载 CDN 与 302 分片绕过规则"
+            }
+            if ($chk.ExceedsWinInet) {
+                Write-Warn "ProxyOverride 拼接后长度超过 2000 字符 ($($chk.Merged.Length))，可能触发 WinINet 截断，建议清理代理软件中冗余的绕过域名"
+                $warnCount++
+            }
+        }
+        # 使用 Windows 系统代理接口同时校验 HTTP 与 HTTPS 对核心 CDN 及日志 302 落地域名的真实绕过结果
+        $leaked = Test-SystemProxySteamBypass $probeHosts
+        if ($leaked.Count -gt 0) {
+            if ($hasPac) {
+                Write-Err ("Windows PAC/系统代理仍会拦截以下 Steam 分片域名 ({0} 个): {1}；请在代理软件内切回系统代理模式或在 PAC 规则中放行 Steam CDN" -f $leaked.Count, ($leaked -join ', '))
+            } else {
+                Write-Err ("Windows 系统代理仍会拦截以下 Steam 分片域名 ({0} 个): {1}" -f $leaked.Count, ($leaked -join ', '))
+            }
+            $errCount++
+        } else {
+            Write-Pass 'Windows 系统代理 (HTTP/HTTPS) 实测已全部放行核心 CDN 及 302 分片落地域名'
+        }
+        if ($redirIps.Count -gt 0) {
+            $ipSample = ($redirIps | Select-Object -First 3) -join ', '
+            if ($sessionProxyHits -gt 0) {
+                Write-Warn "Steam 日志出现国内节点裸 IP 302 跳转 (如 $ipSample)，裸 IP 无法通过域名 ProxyOverride 绕过；建议在代理软件内开启国内 IP 直连 (GEOIP,CN,DIRECT) 或改选上海/北京节点"
+                $warnCount++
+            } else {
+                Write-Info "提示：历史日志曾出现国内节点裸 IP 302 跳转 ($ipSample)；若后续切到华南节点出现限速，可在代理内配置国内 IP 直连"
+            }
+        }
     } else {
-        Write-Pass '系统代理未开启 (纯直连模式)'
+        Write-Pass '系统代理与 PAC 均未开启 (纯直连模式)'
     }
 
     Write-Section '4. Windows 网络栈、QoS、TUN 与限流服务诊断'
     try {
         $at = (Get-NetTCPSetting -SettingName Internet -ErrorAction Stop).AutoTuningLevelLocal.ToString()
-        if ($at -eq 'Disabled') { Write-Err "TCP 接收窗口自动调谐被禁用: $at"; $errCount++ }
-        else { Write-Pass "TCP 接收窗口自动调谐正常: $at" }
+        if ($at -eq 'Disabled') {
+            Write-Err "TCP 接收窗口自动调谐被禁用: $at"
+            $errCount++
+        } elseif ($at -in @('Restricted', 'HighlyRestricted')) {
+            Write-Warn "TCP 接收窗口自动调谐受限 ($at)，高带宽下载可能无法跑满，执行 [1] 可恢复为 normal"
+            $warnCount++
+        } else {
+            Write-Pass "TCP 接收窗口自动调谐正常: $at"
+        }
     } catch {}
     try {
         $off = Get-NetOffloadGlobalSetting -ErrorAction Stop
@@ -637,23 +780,24 @@ function Invoke-Diagnose([string]$SteamDir) {
     # 区分作用于 Steam 的 QoS（[1] 可自动清理，报 ERR）与全局未限定程序名的 QoS（需手动核查，报 WARN）
     $steamQos = @()
     $globalQos = @()
-    try {
-        $allThrottleQos = @(Get-NetQosPolicy -ErrorAction Stop | Where-Object { $_.ThrottleRateActionBitsPerSecond -gt 0 })
-        foreach ($q in $allThrottleQos) {
-            if ($q.AppPathNameMatchCondition -match 'steam' -or $q.Name -match 'steam') {
-                $steamQos += $q
-            } elseif ([string]::IsNullOrEmpty($q.AppPathNameMatchCondition)) {
-                $globalQos += $q
-            }
+    foreach ($item in (Get-ThrottleNetQosPolicies)) {
+        $q = $item.Policy
+        if ($q.AppPathNameMatchCondition -match 'steam' -or $q.Name -match 'steam') {
+            $steamQos += $item
+        } elseif ([string]::IsNullOrEmpty($q.AppPathNameMatchCondition)) {
+            $globalQos += $item
         }
-    } catch {}
+    }
     if ($steamQos.Count -gt 0) {
-        foreach ($q in $steamQos) { Write-Err "发现针对 Steam 的 QoS 限速策略: $($q.Name) -> $($q.ThrottleRateActionBitsPerSecond) bps"; $errCount++ }
+        foreach ($item in $steamQos) {
+            Write-Err "发现针对 Steam 的 QoS 限速策略 ($($item.Store)): $($item.Policy.Name) -> $($item.RateBps) bps"
+            $errCount++
+        }
     } elseif ($globalQos.Count -eq 0) {
         Write-Pass '无影响 Steam 的 Windows NetQosPolicy 限速策略'
     }
-    foreach ($q in $globalQos) {
-        Write-Warn "发现全局 QoS 限速策略 (未限定程序名，[1] 不会自动删除): $($q.Name) -> $($q.ThrottleRateActionBitsPerSecond) bps，请确认是否为公司/个人主动配置"
+    foreach ($item in $globalQos) {
+        Write-Warn "发现全局 QoS 限速策略 ($($item.Store)，未限定程序名，[1] 不会自动删除): $($item.Policy.Name) -> $($item.RateBps) bps，请确认是否为公司/个人主动配置"
         $warnCount++
     }
     $psched = (Get-ItemProperty -LiteralPath $PschedRegKey -ErrorAction SilentlyContinue).NonBestEffortLimit
@@ -748,9 +892,9 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
         HostsRawAttributes    = $hostsRawAttr
         ConfigBackedUp        = $false
         ProxyOverrideModified = $false
-        ProxyOverrideExisted  = [bool]($null -ne $inetInit.PSObject.Properties['ProxyOverride'])
-        ProxyOverride         = $inetInit.ProxyOverride
-        ProxyEnable           = $inetInit.ProxyEnable
+        ProxyOverrideExisted  = [bool]($null -ne $inetInit -and $null -ne $inetInit.PSObject.Properties['ProxyOverride'])
+        ProxyOverride         = if ($null -ne $inetInit) { $inetInit.ProxyOverride } else { $null }
+        ProxyEnable           = if ($null -ne $inetInit) { $inetInit.ProxyEnable } else { $null }
         PschedKeyExisted      = $pschedExisted
         PschedOldValue        = $pschedOldVal
         TcpOldAutoTune        = $tcpOldAT
@@ -765,7 +909,9 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
         # 步骤 1: 备份并清理 hosts 失效 Steam CDN 劫持
         Write-Section '步骤 1/5: 备份并清理 hosts 失效 Steam CDN 劫持规则'
         if ($hostsExists) {
-            [System.IO.File]::Copy($HostsFile, (Join-Path $backupDir 'hosts.bak'), $true)
+            $hostsBakPath = Join-Path $backupDir 'hosts.bak'
+            [System.IO.File]::Copy($HostsFile, $hostsBakPath, $true)
+            Clear-FileProtection $hostsBakPath
             $manifest.HostsBackedUp = $true
             $hostsDoc = Read-TextPreserveEncoding $HostsFile
             $kept = New-Object System.Collections.Generic.List[string]
@@ -799,7 +945,13 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
 
         # 步骤 2: 仅当系统代理已开启时配置 ProxyOverride 绕过 Steam 专属下载 CDN 与 302 分片落地域名
         Write-Section '步骤 2/5: 检查系统代理并绕过 Steam 专属下载 CDN (含 302 分片域)'
-        if ($inetInit.ProxyEnable -eq 1) {
+        $initProxyEnabled = ($null -ne $inetInit -and $inetInit.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$inetInit.ProxyServer))
+        $initPacUrl       = if ($null -ne $inetInit -and $null -ne $inetInit.PSObject.Properties['AutoConfigURL']) { [string]$inetInit.AutoConfigURL } else { '' }
+        $initHasPac       = -not [string]::IsNullOrWhiteSpace($initPacUrl)
+        if ($initHasPac) {
+            Write-Warn "检测到系统配置了 PAC 自动代理脚本 ($initPacUrl)；WinINet 下 PAC 优先于 ProxyOverride，若下载仍走代理请在代理软件中切回系统代理模式或在 PAC 规则中放行 Steam CDN。"
+        }
+        if ($initProxyEnabled) {
             $redirHosts = Get-SteamLogRedirectHosts $SteamDir
             $merge = Get-MergedProxyOverride $inetInit.ProxyOverride $redirHosts
             if ($merge.Added.Count -gt 0) {
@@ -815,7 +967,13 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
             } else {
                 Write-Ok 'ProxyOverride 已包含全部 Steam 下载 CDN 与 302 分片绕过项'
             }
-        } else {
+            # 写入后立即通过 Windows 系统代理接口实测，防止因 ProxyOverride 超长截断或 PAC 覆盖导致静默失效
+            $probeHosts = @('st.dl.eccdnx.com', 'dl.steam.clngaa.com', 'dl1.steam.clngaa.com', 'gstore.val.smogfly.com', 'xz.pphimalayanrt.com', 'static-gslb-st.sycontroller.com') + $redirHosts | Select-Object -Unique
+            $stillLeaked = Test-SystemProxySteamBypass $probeHosts
+            if ($stillLeaked.Count -gt 0) {
+                Write-Warn ("写入后实测仍有 {0} 个 Steam 分片域名被系统代理/PAC 拦截 ({1})，请检查 ProxyOverride 长度是否超 2000 字符或 PAC 规则。" -f $stillLeaked.Count, ($stillLeaked -join ', '))
+            }
+        } elseif (-not $initHasPac) {
             Write-Ok '系统代理未开启 (纯直连模式)，无需改动 ProxyOverride'
         }
 
@@ -828,7 +986,9 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
             $wasRunning = Stop-SteamGracefully $SteamDir
             $cfgPath = Join-Path $SteamDir 'config\config.vdf'
             if ([System.IO.File]::Exists($cfgPath)) {
-                [System.IO.File]::Copy($cfgPath, (Join-Path $backupDir 'config.vdf.bak'), $true)
+                $cfgBakPath = Join-Path $backupDir 'config.vdf.bak'
+                [System.IO.File]::Copy($cfgPath, $cfgBakPath, $true)
+                Clear-FileProtection $cfgBakPath
                 $manifest.ConfigBackedUp = $true
                 $cfg = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
                 $changed = $false
@@ -898,40 +1058,66 @@ function Invoke-Unlock([string]$SteamDir, [int]$TargetCellID = $CellID) {
         Set-ItemProperty -LiteralPath $PschedRegKey -Name 'NonBestEffortLimit' -Type DWord -Value 0
         Write-Ok 'Psched 保留带宽限制已置为 0%'
 
-        $steamQos = @()
-        try {
-            $steamQos = @(Get-NetQosPolicy -ErrorAction Stop | Where-Object {
-                $_.ThrottleRateActionBitsPerSecond -gt 0 -and ($_.AppPathNameMatchCondition -match 'steam' -or $_.Name -match 'steam')
-            })
-        } catch {}
-        foreach ($q in $steamQos) {
+        $steamQos = @(Get-ThrottleNetQosPolicies | Where-Object {
+            $_.Policy.AppPathNameMatchCondition -match 'steam' -or $_.Policy.Name -match 'steam'
+        })
+        foreach ($item in $steamQos) {
+            $q = $item.Policy
             try {
                 $rmParams = @{ Name = $q.Name; Confirm = $false; ErrorAction = 'Stop' }
-                if ($q.PolicyStore -and $q.PolicyStore -in @('ActiveStore', 'PersistentStore')) {
-                    $rmParams['PolicyStore'] = $q.PolicyStore
+                if ($item.Store -eq 'ActiveStore') {
+                    $rmParams['PolicyStore'] = 'ActiveStore'
                 }
                 Remove-NetQosPolicy @rmParams
                 $qRec = [ordered]@{
-                    Name                            = $q.Name
-                    AppPathNameMatchCondition       = $q.AppPathNameMatchCondition
-                    ThrottleRateActionBitsPerSecond = $q.ThrottleRateActionBitsPerSecond
-                    NetworkProfile                  = [string]$q.NetworkProfile
-                    PolicyStore                     = [string]$q.PolicyStore
+                    Name                            = [string]$q.Name
+                    ThrottleRateActionBitsPerSecond = $item.RateBps
+                    PolicyStore                     = $item.Store
                 }
-                foreach ($optProp in @(
-                    'DSCPAction', 'IPProtocolMatchCondition',
-                    'IPDstPrefixMatchCondition', 'IPSrcPrefixMatchCondition',
-                    'IPDstPortStartMatchCondition', 'IPDstPortEndMatchCondition',
-                    'IPSrcPortStartMatchCondition', 'IPSrcPortEndMatchCondition',
-                    'URIMatchCondition', 'Precedence'
-                )) {
-                    $val = $q.$optProp
-                    if ($null -ne $val -and "$val" -ne '' -and "$val" -ne '-1' -and "$val" -ne '0') {
-                        $qRec[$optProp] = $val
+                if (-not [string]::IsNullOrWhiteSpace([string]$q.AppPathNameMatchCondition)) {
+                    $qRec['AppPathNameMatchCondition'] = [string]$q.AppPathNameMatchCondition
+                }
+                if ($null -ne $q.NetworkProfile -and "$($q.NetworkProfile)" -ne '') {
+                    $qRec['NetworkProfile'] = [string]$q.NetworkProfile
+                }
+                if ($null -ne $q.DSCPAction -and [int]$q.DSCPAction -ge 0) {
+                    $qRec['DSCPAction'] = [int]$q.DSCPAction
+                }
+                if ($null -ne $q.PriorityValue8021Action -and [int]$q.PriorityValue8021Action -ge 0) {
+                    $qRec['PriorityValue8021Action'] = [int]$q.PriorityValue8021Action
+                }
+                if ($null -ne $q.MinBandwidthWeightAction -and [int]$q.MinBandwidthWeightAction -gt 0) {
+                    $qRec['MinBandwidthWeightAction'] = [int]$q.MinBandwidthWeightAction
+                }
+                if ($null -ne $q.IPProtocolMatchCondition -and "$($q.IPProtocolMatchCondition)" -in @('TCP', 'UDP', 'Both')) {
+                    $qRec['IPProtocolMatchCondition'] = [string]$q.IPProtocolMatchCondition
+                }
+                foreach ($strProp in @('IPDstPrefixMatchCondition', 'IPSrcPrefixMatchCondition', 'URIMatchCondition')) {
+                    $sv = $q.$strProp
+                    if (-not [string]::IsNullOrWhiteSpace([string]$sv)) { $qRec[$strProp] = [string]$sv }
+                }
+                if ($qRec.Contains('URIMatchCondition') -and $q.URIRecursiveMatchCondition -eq $true) {
+                    $qRec['URIRecursiveMatchCondition'] = $true
+                }
+                if ($null -ne $q.IPPortMatchCondition -and [uint16]$q.IPPortMatchCondition -gt 0) {
+                    $qRec['IPPortMatchCondition'] = [uint16]$q.IPPortMatchCondition
+                } else {
+                    foreach ($portProp in @(
+                        'IPDstPortStartMatchCondition', 'IPDstPortEndMatchCondition',
+                        'IPSrcPortStartMatchCondition', 'IPSrcPortEndMatchCondition'
+                    )) {
+                        $pv = $q.$portProp
+                        if ($null -ne $pv -and [uint16]$pv -gt 0) { $qRec[$portProp] = [uint16]$pv }
                     }
                 }
+                if ($null -ne $q.NetDirectPortMatchCondition -and [uint16]$q.NetDirectPortMatchCondition -gt 0) {
+                    $qRec['NetDirectPortMatchCondition'] = [uint16]$q.NetDirectPortMatchCondition
+                }
+                if ($null -ne $q.Precedence -and [uint32]$q.Precedence -gt 0) {
+                    $qRec['Precedence'] = [uint32]$q.Precedence
+                }
                 $manifest.RemovedQosPolicies += $qRec
-                Write-Ok "已移除 Steam QoS 限速策略: $($q.Name)"
+                Write-Ok "已移除 Steam QoS 限速策略 ($($item.Store)): $($q.Name)"
             } catch {
                 Write-Warn ("无法移除 Steam QoS 策略 $($q.Name) (可能受组策略/GPO 管理): $($_.Exception.Message)")
             }
@@ -991,17 +1177,25 @@ function Resolve-BackupDirFromPointer([string]$PointerFile, [switch]$AllowFallba
             }
         }
     }
-    # 3) 仅在显式开启兜底扫描时，扫描 backups 下最早包含 manifest.json 的备份目录
+    # 3) 仅在显式开启兜底扫描时，扫描 backups 下最早包含有效未回滚 manifest.json 的备份目录
     if ($AllowFallbackScan -and [System.IO.Directory]::Exists($BackupRoot)) {
-        $fallback = Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue |
-            Sort-Object Name | Where-Object { [System.IO.File]::Exists((Join-Path $_.FullName 'manifest.json')) } | Select-Object -First 1
-        if ($fallback) { return $fallback.FullName }
+        $dirs = Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name
+        foreach ($d in $dirs) {
+            $mp = Join-Path $d.FullName 'manifest.json'
+            if (-not [System.IO.File]::Exists($mp)) { continue }
+            try {
+                $dm = [System.IO.File]::ReadAllText($mp, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($null -ne $dm -and $null -ne $dm.PSObject.Properties['RolledBack'] -and [bool]$dm.RolledBack) { continue }
+            } catch {}
+            return $d.FullName
+        }
     }
     return $null
 }
 
 function Sync-InitialProxySnapshotIfUnrecorded($InetProps) {
     # 解决“首次 [1] 时未开代理，后续开代理再执行 [1] 或 [3] 后，[4] 回滚遗漏还原 ProxyOverride”的状态机缺口
+    if ($null -eq $InetProps) { return $false }
     $initDir = Resolve-BackupDirFromPointer (Join-Path $BackupRoot 'initial.txt')
     if (-not $initDir) { return $false }
     $manifestPath = Join-Path $initDir 'manifest.json'
@@ -1023,6 +1217,7 @@ function Sync-InitialProxySnapshotIfUnrecorded($InetProps) {
 }
 
 function Ensure-ProxyInitialBackup($InetProps) {
+    if ($null -eq $InetProps) { return }
     $initFile = Join-Path $BackupRoot 'initial.txt'
     $initDir = Resolve-BackupDirFromPointer $initFile
     if ($initDir) {
@@ -1067,7 +1262,7 @@ function Invoke-WatchProxy([string]$SteamDir = '') {
     while ($running) {
         try {
             $inet = Get-ItemProperty -LiteralPath $InetRegKey -ErrorAction SilentlyContinue
-            if ($inet.ProxyEnable -eq 1) {
+            if ($null -ne $inet -and $inet.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$inet.ProxyServer)) {
                 $redirHosts = Get-SteamLogRedirectHosts $SteamDir
                 $res = Get-MergedProxyOverride $inet.ProxyOverride $redirHosts
                 if ($res.Added.Count -gt 0) {
@@ -1127,6 +1322,15 @@ function Invoke-Rollback {
     if (-not $backupDir) { $backupDir = Resolve-BackupDirFromPointer (Join-Path $BackupRoot 'latest.txt') }
     if (-not $backupDir) { $backupDir = Resolve-BackupDirFromPointer (Join-Path $BackupRoot 'initial.txt') -AllowFallbackScan }
     if (-not $backupDir) {
+        $hasRolledBackHistory = $false
+        if ([System.IO.Directory]::Exists($BackupRoot)) {
+            $hasRolledBackHistory = @(Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue |
+                Where-Object { [System.IO.File]::Exists((Join-Path $_.FullName 'manifest.json')) }).Count -gt 0
+        }
+        if ($hasRolledBackHistory) {
+            Write-Ok '当前已处于回滚后的原始状态（无待还原的解锁修改），无需重复回滚。'
+            return
+        }
         Write-Err '未找到任何有效备份记录，尚未执行过解锁修改或 backups 目录缺失。'
         if ($Mode -ne 'Menu') { exit 1 }
         return
@@ -1213,18 +1417,29 @@ function Invoke-Rollback {
 
     if ($willRestoreQos) {
         foreach ($q in @($m.RemovedQosPolicies)) {
-            $qp = @{ Name = $q.Name; ThrottleRateActionBitsPerSecond = [long]$q.ThrottleRateActionBitsPerSecond }
+            $rateVal = if ($null -ne $q.PSObject.Properties['ThrottleRateActionBitsPerSecond'] -and $null -ne $q.ThrottleRateActionBitsPerSecond) {
+                [uint64]$q.ThrottleRateActionBitsPerSecond
+            } elseif ($null -ne $q.PSObject.Properties['ThrottleRateAction'] -and $null -ne $q.ThrottleRateAction) {
+                [uint64]$q.ThrottleRateAction
+            } else {
+                [uint64]0
+            }
+            $qp = @{ Name = [string]$q.Name; ThrottleRateActionBitsPerSecond = $rateVal }
             foreach ($propName in @(
                 'AppPathNameMatchCondition', 'NetworkProfile', 'PolicyStore',
-                'DSCPAction', 'IPProtocolMatchCondition',
+                'DSCPAction', 'PriorityValue8021Action', 'MinBandwidthWeightAction',
+                'IPProtocolMatchCondition',
                 'IPDstPrefixMatchCondition', 'IPSrcPrefixMatchCondition',
+                'IPPortMatchCondition', 'NetDirectPortMatchCondition',
                 'IPDstPortStartMatchCondition', 'IPDstPortEndMatchCondition',
                 'IPSrcPortStartMatchCondition', 'IPSrcPortEndMatchCondition',
-                'URIMatchCondition', 'Precedence'
+                'URIMatchCondition', 'URIRecursiveMatchCondition', 'Precedence'
             )) {
-                if ($null -ne $q.PSObject.Properties[$propName] -and $null -ne $q.$propName -and "$($q.$propName)" -ne '') {
-                    $qp[$propName] = $q.$propName
-                }
+                if ($null -eq $q.PSObject.Properties[$propName] -or $null -eq $q.$propName -or "$($q.$propName)" -eq '') { continue }
+                if ($propName -eq 'PolicyStore' -and "$($q.$propName)" -ne 'ActiveStore') { continue }
+                if ($propName -eq 'IPProtocolMatchCondition' -and "$($q.$propName)" -notin @('TCP', 'UDP', 'Both')) { continue }
+                if ($propName -in @('DSCPAction', 'PriorityValue8021Action') -and [int]$q.$propName -lt 0) { continue }
+                $qp[$propName] = $q.$propName
             }
             try {
                 New-NetQosPolicy @qp -ErrorAction Stop | Out-Null
@@ -1251,9 +1466,10 @@ function Invoke-Rollback {
 
     if ($m.ConfigBackedUp -and $m.SteamPath) {
         $cfgBak = Join-Path $backupDir 'config.vdf.bak'
-        if ([System.IO.File]::Exists($cfgBak)) {
+        $cfgDst = Join-Path $m.SteamPath 'config\config.vdf'
+        $cfgDir = Split-Path -Parent $cfgDst
+        if ([System.IO.File]::Exists($cfgBak) -and [System.IO.Directory]::Exists($cfgDir)) {
             $wasRunning = Stop-SteamGracefully $m.SteamPath
-            $cfgDst = Join-Path $m.SteamPath 'config\config.vdf'
             Clear-FileProtection $cfgDst
             [System.IO.File]::Copy($cfgBak, $cfgDst, $true)
             Write-Ok '已恢复原 Steam config.vdf'
@@ -1263,11 +1479,33 @@ function Invoke-Rollback {
                 Write-Info '已指定 -NoRestartSteam，请手动启动 Steam。'
             }
         } else {
-            Write-Warn "未找到 $cfgBak (可能被误删)，已跳过 config.vdf 恢复"
+            Write-Warn "未找到 $cfgBak 或目标目录 $cfgDir 不存在，已跳过 config.vdf 恢复"
             $rollbackWarnings++
         }
     }
     if ($rollbackWarnings -eq 0) {
+        # 标记本轮历史备份均已回滚并清理活动指针，避免重复回滚误命中间快照或未来 [1] -> [4] 误还原陈旧快照
+        try {
+            $rolledAt = Get-Date -Format 'yyyyMMdd_HHmmss'
+            if ([System.IO.Directory]::Exists($BackupRoot)) {
+                foreach ($bd in @(Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue)) {
+                    $mp = Join-Path $bd.FullName 'manifest.json'
+                    if (-not [System.IO.File]::Exists($mp)) { continue }
+                    try {
+                        $dm = [System.IO.File]::ReadAllText($mp, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                        if ($null -eq $dm) { continue }
+                        if ($null -ne $dm.PSObject.Properties['RolledBack'] -and [bool]$dm.RolledBack) { continue }
+                        $dm | Add-Member -NotePropertyName 'RolledBack'   -NotePropertyValue $true -Force
+                        $dm | Add-Member -NotePropertyName 'RolledBackAt' -NotePropertyValue $rolledAt -Force
+                        Write-Utf8NoBom $mp ($dm | ConvertTo-Json -Depth 4)
+                    } catch {}
+                }
+            }
+            foreach ($ptr in @('initial.txt', 'latest.txt')) {
+                $pf = Join-Path $BackupRoot $ptr
+                if ([System.IO.File]::Exists($pf)) { Remove-Item -LiteralPath $pf -Force -ErrorAction SilentlyContinue }
+            }
+        } catch {}
         Write-Ok '全部配置已 100% 回滚至初始状态。'
     } else {
         Write-Warn "回滚已完成，但存在 $rollbackWarnings 项警告，请查看上方 [WARN] 详情。"
